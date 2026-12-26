@@ -1,8 +1,39 @@
 name: CI
 
-on: [push]
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
+  native:
+    name: Release tests (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify host architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Build Release
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+      - name: Run the complete suite
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 300
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-26.04
@@ -17,7 +48,7 @@ jobs:
         run: cmake -B build -DCOVERAGE=ON
 
       - name: Build and Run Coverage
-        run: cmake --build build --target coverage -j$(nproc)
+        run: cmake --build build --target coverage -j"$(nproc)"
 
       - name: Upload Coverage Report
         uses: actions/upload-artifact@v4
@@ -43,11 +74,13 @@ jobs:
         run: cmake -B build -DSANITIZER=${{ matrix.sanitizer }}
 
       - name: Build
-        run: cmake --build build -j$(nproc)
+        run: cmake --build build -j"$(nproc)"
 
       - name: Run Tests
         working-directory: build
-        run: ctest --output-on-failure --timeout 300
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --output-on-failure --no-tests=error --timeout 300
 
   docs:
     name: Build Documentation
@@ -79,14 +112,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config
 
       - name: Configure
         run: cmake -B build -DCMAKE_INSTALL_PREFIX=install_test
 
       - name: Build and Install
         run: |
-          cmake --build build -j$(nproc)
+          cmake --build build -j"$(nproc)"
           cmake --build build --target install
 
       - name: Verify Artifacts
@@ -99,3 +132,11 @@ jobs:
           SOVERSION=$(sed -n 's/^Version: \([0-9]\+\)\..*/\1/p' install_test/lib/pkgconfig/ufifo.pc)
           test -n "${SOVERSION}"
           test -L "install_test/lib/libufifo.so.${SOVERSION}"
+
+      - name: Exercise the installed library from a C client
+        run: |
+          export PKG_CONFIG_LIBDIR="$PWD/install_test/lib/pkgconfig"
+          pkg-config --cflags --libs ufifo > build/ufifo.flags
+          cc -D_GNU_SOURCE -std=c11 -Wall -Werror test/stability/ufifo_soak.c \
+            -o build/installed_client @build/ufifo.flags
+          LD_LIBRARY_PATH="$PWD/install_test/lib" timeout 30 build/installed_client 1

@@ -9,7 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-and-release:
+    needs: verify
     name: Build and Release for ${{ matrix.artifact_arch }}
     runs-on: ubuntu-latest
     strategy:
@@ -38,14 +44,14 @@ jobs:
 
       - name: Configure CMake
         run: |
-          CMAKE_FLAGS="-DUFIFO_SEPARATE_DBGINFO=ON"
+          CMAKE_FLAGS=(-DUFIFO_SEPARATE_DBGINFO=ON)
           if [ -n "${{ matrix.target }}" ]; then
-            CMAKE_FLAGS="$CMAKE_FLAGS -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/${{ matrix.target }}.cmake"
+            CMAKE_FLAGS+=("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/${{ matrix.target }}.cmake")
           fi
-          cmake -B build $CMAKE_FLAGS
+          cmake -B build "${CMAKE_FLAGS[@]}"
 
       - name: Build
-        run: cmake --build build -j$(nproc)
+        run: cmake --build build -j"$(nproc)"
 
       - name: Package artifacts
         run: |
@@ -68,6 +74,7 @@ jobs:
           prerelease: false
 
   release-docs:
+    needs: verify
     name: Build and Release API Docs
     runs-on: ubuntu-latest
     steps:
