@@ -16,3 +16,15 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     set_tests_properties(UfifoRegistrationTest.PublishAfterTwoLaps
         PROPERTIES TIMEOUT 10 LABELS "functional;quick;lifecycle;protocol")
 endif()
+
+add_executable(ufifo_soak test/stability/ufifo_soak.c)
+target_link_libraries(ufifo_soak PRIVATE ufifo_shared ${RT_LIBRARY} ${PTHREAD_LIBRARY})
+target_compile_options(ufifo_soak PRIVATE -Wall -Werror)
+add_dependencies(ufifo_test ufifo_soak)
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    add_test(NAME UfifoSoakTest.Broadcast COMMAND ufifo_soak 1)
+    add_test(NAME UfifoSoakTest.Corruption COMMAND ufifo_soak 1 corrupt)
+    add_test(NAME UfifoSoakTest.Stall COMMAND ufifo_soak 1 stall)
+    set_tests_properties(UfifoSoakTest.Broadcast UfifoSoakTest.Corruption UfifoSoakTest.Stall
+        PROPERTIES TIMEOUT 30 LABELS "functional;stress;concurrency;process")
+endif()
