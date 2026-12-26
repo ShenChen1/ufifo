@@ -83,9 +83,7 @@ TEST_F(UfifoReapTest, NoLockWriterDefersReapingUntilRefreshedSpaceIsInsufficient
     ASSERT_EQ(kHalf, ufifo_put(writer, data + kHalf, kHalf));
     char output[kCapacity]{};
     constexpr size_t kConsumed = kHalf + 1;
-    ASSERT_EQ(kConsumed, ufifo_peek(reader, output, kConsumed));
-    // Model an out publication before the reader refreshes the shared minimum.
-    ufifo_atomic_store_release(reader->kfifo.out, kConsumed);
+    ASSERT_EQ(kConsumed, ufifo_get(reader, output, kConsumed));
     ASSERT_EQ(0, memcmp(output, data, kConsumed));
     ASSERT_EQ(kCapacity, ufifo_len(writer));
     ASSERT_EQ(kHalf, ufifo_put(writer, data + kCapacity, kHalf));

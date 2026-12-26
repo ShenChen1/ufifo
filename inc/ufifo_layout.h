@@ -8,7 +8,7 @@
 #include "ufifo.h"
 #include "utils.h"
 
-#define UFIFO_LAYOUT_ABI 4U
+#define UFIFO_LAYOUT_ABI 25U
 #define UFIFO_CACHELINE_SIZE 64U
 
 /* Keep independently published RX/TX epochs on separate cache lines. */
@@ -18,11 +18,11 @@ typedef struct __attribute__((aligned(UFIFO_CACHELINE_SIZE))) {
 } ufifo_wait_word_t;
 
 /*
- * Receive-slot control data (stored in shared memory).
+ * Keep independently published reader cursors on separate cache lines.
  * users[0..max_users-1] are registered user slots.
  * In SOLE mode, users[max_users] stores the global receive position.
  */
-typedef struct {
+typedef struct __attribute__((aligned(UFIFO_CACHELINE_SIZE))) {
     pid_t pid;
     ufifo_atomic_bool_t active;
     ufifo_atomic_size_t out;

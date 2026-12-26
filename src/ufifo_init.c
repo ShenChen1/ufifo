@@ -15,7 +15,8 @@
 #include "log2.h"
 #include "utils.h"
 
-#define UFIFO_DATA_ALIGNMENT 64U
+_Static_assert(sizeof(ufifo_ctrl_t) % UFIFO_CACHELINE_SIZE == 0, "unaligned control block");
+_Static_assert(sizeof(ufifo_sub_ctrl_t) == UFIFO_CACHELINE_SIZE, "unexpected reader slot size");
 
 bool __ufifo_reap_dead_user(ufifo_t *handle, size_t user_id)
 {
@@ -128,18 +129,13 @@ static int __ufifo_checked_add(size_t left, size_t right, size_t *result)
     return 0;
 }
 
-static int __ufifo_checked_mul(size_t left, size_t right, size_t *result)
+static int __ufifo_expected_data_offset(size_t max_users, size_t *data_offset)
 {
-    if (left != 0 && right > SIZE_MAX / left)
+    const size_t max_slots = (SIZE_MAX - sizeof(ufifo_ctrl_t)) / sizeof(ufifo_sub_ctrl_t);
+    if (max_users >= max_slots)
         return -EOVERFLOW;
-    *result = left * right;
+    *data_offset = sizeof(ufifo_ctrl_t) + (max_users + 1) * sizeof(ufifo_sub_ctrl_t);
     return 0;
-}
-
-static int __ufifo_align_up(size_t value, size_t alignment, size_t *result)
-{
-    size_t remainder = value % alignment;
-    return remainder == 0 ? (*result = value, 0) : __ufifo_checked_add(value, alignment - remainder, result);
 }
 
 static bool __ufifo_fits_off_t(size_t value)
@@ -151,19 +147,7 @@ static bool __ufifo_fits_off_t(size_t value)
 static int
 __ufifo_calculate_layout(const ufifo_alloc_t *alloc, size_t *data_offset, size_t *data_size, size_t *mapping_size)
 {
-    size_t users_size;
-    size_t control_size;
-    if (alloc->max_users == SIZE_MAX)
-        return -EOVERFLOW;
-    size_t slot_count = alloc->max_users + 1;
-    int ret = __ufifo_checked_mul(slot_count, sizeof(ufifo_sub_ctrl_t), &users_size);
-
-    if (ret < 0)
-        return ret;
-    ret = __ufifo_checked_add(sizeof(ufifo_ctrl_t), users_size, &control_size);
-    if (ret < 0)
-        return ret;
-    ret = __ufifo_align_up(control_size, UFIFO_DATA_ALIGNMENT, data_offset);
+    int ret = __ufifo_expected_data_offset(alloc->max_users, data_offset);
     if (ret < 0)
         return ret;
     *data_size = roundup_pow_of_two(alloc->size);
@@ -174,20 +158,6 @@ __ufifo_calculate_layout(const ufifo_alloc_t *alloc, size_t *data_offset, size_t
     if (*data_size > SSIZE_MAX)
         return -EOVERFLOW;
     return __ufifo_checked_add(*data_offset, *data_size, mapping_size);
-}
-
-static int __ufifo_expected_data_offset(size_t max_users, size_t *data_offset)
-{
-    size_t users_size;
-    size_t control_size;
-    if (max_users == SIZE_MAX)
-        return -EOVERFLOW;
-    int ret = __ufifo_checked_mul(max_users + 1, sizeof(ufifo_sub_ctrl_t), &users_size);
-
-    if (ret < 0)
-        return ret;
-    ret = __ufifo_checked_add(sizeof(ufifo_ctrl_t), users_size, &control_size);
-    return ret < 0 ? ret : __ufifo_align_up(control_size, UFIFO_DATA_ALIGNMENT, data_offset);
 }
 
 static int __ufifo_validate_layout(ufifo_t *handle, size_t file_size)
@@ -302,9 +272,6 @@ error:
 static int __ufifo_init_from_user(ufifo_t *handle, const ufifo_alloc_t *alloc)
 {
     size_t data_offset;
-    if (alloc->max_users == SIZE_MAX)
-        return -EOVERFLOW;
-    size_t slot_count = alloc->max_users + 1;
     int ret = __ufifo_calculate_layout(alloc, &data_offset, &handle->shm_size, &handle->mapping_size);
 
     if (ret < 0)
@@ -334,7 +301,7 @@ static int __ufifo_init_from_user(ufifo_t *handle, const ufifo_alloc_t *alloc)
     handle->ctrl->cached_min_out = 0;
     memset(&handle->ctrl->rx_wait, 0, sizeof(handle->ctrl->rx_wait));
     memset(&handle->ctrl->tx_wait, 0, sizeof(handle->ctrl->tx_wait));
-    memset(handle->ctrl->users, 0, slot_count * sizeof(ufifo_sub_ctrl_t));
+    memset(handle->ctrl->users, 0, (alloc->max_users + 1) * sizeof(ufifo_sub_ctrl_t));
 
     ret = __ufifo_register_handle(handle, true);
     if (ret < 0)

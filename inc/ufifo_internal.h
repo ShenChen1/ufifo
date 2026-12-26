@@ -164,7 +164,12 @@ static inline bool __ufifo_refresh_shared_capacity(ufifo_t *handle)
 
 static inline bool __ufifo_should_scan_after_consume(ufifo_t *handle, size_t old_out)
 {
-    if (old_out == ufifo_atomic_load_acquire(&handle->ctrl->cached_min_out)) {
+    /* Let a writer under pressure collect partial progress until this reader catches up. */
+    if (handle->lock_type == UFIFO_LOCK_NONE && handle->role_type == UFIFO_ROLE_CONSUMER) {
+        const size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
+        if (out == ufifo_atomic_load_acquire(handle->kfifo.in))
+            return true;
+    } else if (old_out == ufifo_atomic_load_acquire(&handle->ctrl->cached_min_out)) {
         return true;
     }
 

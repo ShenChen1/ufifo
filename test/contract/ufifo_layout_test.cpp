@@ -20,6 +20,29 @@ TEST(UfifoLayoutTest, WaitEpochsUseSeparateCacheLines)
     EXPECT_EQ(UFIFO_CACHELINE_SIZE, offsetof(ufifo_ctrl_t, tx_wait) - offsetof(ufifo_ctrl_t, rx_wait));
 }
 
+TEST(UfifoLayoutTest, ReaderCursorsUseSeparateCacheLines)
+{
+    EXPECT_EQ(UFIFO_CACHELINE_SIZE, sizeof(ufifo_sub_ctrl_t));
+    EXPECT_EQ(UFIFO_CACHELINE_SIZE, alignof(ufifo_sub_ctrl_t));
+    EXPECT_EQ(sizeof(ufifo_ctrl_t), offsetof(ufifo_ctrl_t, users));
+    EXPECT_EQ(0U, sizeof(ufifo_ctrl_t) % UFIFO_CACHELINE_SIZE);
+}
+
+TEST(UfifoLayoutTest, ExtraSlotOverflowLeavesNoObject)
+{
+    ufifo_init_t init{};
+    init.opt = UFIFO_OPT_ALLOC;
+    init.alloc.size = UFIFO_CACHELINE_SIZE;
+    init.alloc.data_mode = UFIFO_DATA_SHARED;
+    init.alloc.max_users = (SIZE_MAX - sizeof(ufifo_ctrl_t)) / sizeof(ufifo_sub_ctrl_t);
+    const auto name = GenerateName("layout_slot_overflow");
+    ufifo_t *owner = nullptr;
+    EXPECT_EQ(-EOVERFLOW, ufifo_open(name.c_str(), &init, &owner));
+    EXPECT_EQ(nullptr, owner);
+    EXPECT_EQ(-1, shm_open(name.c_str(), O_RDWR, 0));
+    EXPECT_EQ(ENOENT, errno);
+}
+
 TEST(UfifoLayoutTest, SharedAtomicScalarsAreAlwaysLockFree)
 {
     EXPECT_TRUE(__atomic_always_lock_free(sizeof(ufifo_atomic_bool_t), nullptr));
@@ -53,12 +76,18 @@ TEST(UfifoLayoutTest, RejectsIncompatibleSharedLayout)
     ufifo_t *owner = nullptr;
     ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &owner));
 
-    owner->ctrl->layout_abi = UFIFO_LAYOUT_ABI - 1;
+    constexpr uint32_t kPackedSlotAbi = 4;
     ufifo_init_t attach = {};
     attach.opt = UFIFO_OPT_ATTACH;
-    ufifo_t *client = nullptr;
-    EXPECT_EQ(-EPROTO, ufifo_open(name.c_str(), &attach, &client));
-    EXPECT_EQ(nullptr, client);
+    for (uint32_t incompatible : { kPackedSlotAbi, UFIFO_LAYOUT_ABI - 1 }) {
+        owner->ctrl->layout_abi = incompatible;
+        ufifo_t *client = nullptr;
+        EXPECT_EQ(-EPROTO, ufifo_open(name.c_str(), &attach, &client));
+        EXPECT_EQ(nullptr, client);
+        if (client) {
+            EXPECT_EQ(0, ufifo_close(client));
+        }
+    }
 
     owner->ctrl->layout_abi = UFIFO_LAYOUT_ABI;
     EXPECT_EQ(0, ufifo_destroy(owner));
