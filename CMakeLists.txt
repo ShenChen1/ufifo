@@ -138,6 +138,14 @@ if(BUILD_TESTING)
     endforeach()
     set_tests_properties(${EXAMPLES} PROPERTIES LABELS example TIMEOUT 60)
     set_tests_properties(record-tag record-tag-cb PROPERTIES RESOURCE_LOCK record_tag_shm)
+
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME UfifoBenchTest.BroadcastTools
+            COMMAND ${Python3_EXECUTABLE} -B -m unittest test_current.CurrentTest test_report.ReportingTest test_spmc.PlanTest
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/benchmark/spmc)
+        set_tests_properties(UfifoBenchTest.BroadcastTools PROPERTIES LABELS tools TIMEOUT 15)
+    endif()
 endif()
 
 # Setup CPack for generating deb, rpm, tar files
