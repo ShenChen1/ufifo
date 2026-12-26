@@ -6,6 +6,25 @@
 
 #include "utils.h"
 
+typedef enum {
+    UFIFO_OP_PUT,
+    UFIFO_OP_GET,
+    UFIFO_OP_PEEK,
+} ufifo_operation_e;
+
+typedef struct {
+    ufifo_wait_type_e type;
+    long millisec;
+} ufifo_wait_options_t;
+
+static const ufifo_wait_options_t nonblocking = { .type = UFIFO_WAIT_NONE };
+static const ufifo_wait_options_t blocking = { .type = UFIFO_WAIT_BLOCK };
+
+static inline ufifo_wait_options_t timed_wait(long millisec)
+{
+    return (ufifo_wait_options_t){ .type = UFIFO_WAIT_TIMED, .millisec = millisec };
+}
+
 static int __ufifo_prepare_deadline(ufifo_wait_type_e wait_type,
                                     long millisec,
                                     struct timespec *storage,
@@ -28,13 +47,11 @@ static int __ufifo_prepare_deadline(ufifo_wait_type_e wait_type,
     return 0;
 }
 
-static inline __attribute__((always_inline)) int __ufifo_begin_data_operation(ufifo_t *handle,
-                                                                              ufifo_wait_type_e wait_type,
-                                                                              long millisec,
-                                                                              struct timespec *storage,
-                                                                              const struct timespec **deadline)
+static inline __attribute__((always_inline)) int
+__ufifo_begin_data_operation(ufifo_t *handle, ufifo_wait_options_t wait,
+                             struct timespec *storage, const struct timespec **deadline)
 {
-    int ret = __ufifo_prepare_deadline(wait_type, millisec, storage, deadline);
+    int ret = __ufifo_prepare_deadline(wait.type, wait.millisec, storage, deadline);
     if (ret == 0)
         ret = __ufifo_data_lock_until(handle, *deadline);
     if (ret < 0)
@@ -65,7 +82,8 @@ static size_t __ufifo_read_hook(ufifo_t *handle, size_t out, void *buf, size_t l
     return count;
 }
 
-static inline int __ufifo_finish_data_operation(ufifo_t *handle, const ufifo_wait_result_t *result, int ret)
+static inline ssize_t
+__ufifo_finish_data_operation(ufifo_t *handle, const ufifo_wait_result_t *result, ssize_t ret)
 {
     if (!result->data_lock_held)
         return ret;
@@ -84,11 +102,9 @@ static inline int __ufifo_prepare_write_space(ufifo_t *handle,
                                               ufifo_wait_result_t *result)
 {
     if (wait_type == UFIFO_WAIT_NONE) {
-        result->length = __ufifo_tx_available_fast(handle);
-        if (result->length >= size)
+        if (__ufifo_tx_available_fast(handle) >= size)
             return 0;
         if (!__ufifo_is_shared(handle)) {
-            result->length = 0;
             errno = EAGAIN;
             return -EAGAIN;
         }
@@ -96,293 +112,184 @@ static inline int __ufifo_prepare_write_space(ufifo_t *handle,
     return __ufifo_wait_for_space(handle, size, wait_type, deadline, result);
 }
 
-static inline int __ufifo_publish_data(ufifo_t *handle, void *buf, size_t size, size_t *length)
+static inline ssize_t __ufifo_publish_data(ufifo_t *handle, void *buf, size_t size)
 {
     if (unlikely(handle->hook.recput)) {
         const size_t in = ufifo_atomic_load_relaxed(handle->kfifo.in);
         const size_t offset = handle->kfifo.mask & in;
-        *length = handle->hook.recput(handle->shm_mem + offset, handle->kfifo.mask - offset + 1, handle->shm_mem, buf);
-        if (size != *length) {
+        const size_t tail = handle->kfifo.mask - offset + 1;
+        if (handle->hook.recput(handle->shm_mem + offset, tail, handle->shm_mem, buf) != size) {
             errno = EIO;
-            *length = 0;
             return -EIO;
         }
-        ufifo_atomic_store_release(handle->kfifo.in, in + *length);
+        ufifo_atomic_store_release(handle->kfifo.in, in + size);
     } else {
-        *length = kfifo_in(&handle->kfifo, handle->shm_mem, buf, size);
+        size = kfifo_in(&handle->kfifo, handle->shm_mem, buf, size);
     }
     __ufifo_notify_readers(handle);
-    return 0;
+    return (ssize_t)size;
 }
 
-static inline int __ufifo_prepare_read_size(ufifo_t *handle, size_t *size, size_t record_length)
+static inline int __ufifo_prepare_read(ufifo_t *handle, ufifo_wait_type_e type,
+                                       const struct timespec *deadline, ufifo_wait_result_t *result)
 {
-    if (unlikely(handle->hook.recsize && *size < record_length)) {
-        errno = ENOBUFS;
-        return -ENOBUFS;
+    if (type != UFIFO_WAIT_NONE)
+        return __ufifo_wait_for_data(handle, deadline, result);
+
+    result->length = __ufifo_rx_data_len_fast(handle);
+    if (result->length != 0)
+        return 0;
+    errno = EAGAIN;
+    return -EAGAIN;
+}
+
+static inline ssize_t
+__ufifo_copy_data(ufifo_t *handle, void *buf, size_t size, size_t ready, bool consume)
+{
+    if (unlikely(handle->hook.recsize)) {
+        if (size < ready) {
+            errno = ENOBUFS;
+            return -ENOBUFS;
+        }
+        size = ready;
     }
-    if (handle->hook.recsize)
-        *size = record_length;
-    return 0;
+    if (!consume && !handle->hook.recget)
+        return (ssize_t)kfifo_out_peek(&handle->kfifo, handle->shm_mem, buf, size);
+
+    const size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
+    if (unlikely(handle->hook.recget)) {
+        size = __ufifo_read_hook(handle, out, buf, size);
+        if (size == 0) {
+            errno = EIO;
+            return -EIO;
+        }
+        if (!consume)
+            return (ssize_t)size;
+        ufifo_atomic_store_release(handle->kfifo.out, out + size);
+    } else {
+        size = kfifo_out(&handle->kfifo, handle->shm_mem, buf, size);
+    }
+    __ufifo_notify_after_consume(handle, out);
+    return (ssize_t)size;
 }
 
 static inline __attribute__((always_inline)) ssize_t
-__ufifo_put(ufifo_t *handle, void *buf, size_t size, ufifo_wait_type_e wait_type, long millisec)
+__ufifo_transfer(ufifo_t *handle, void *buf, size_t size, ufifo_operation_e op, ufifo_wait_options_t wait)
 {
-    int perm_ret = __ufifo_check_write_permission(handle);
-    if (perm_ret < 0)
-        return perm_ret;
-
-    int ret;
-    size_t len = 0;
-    struct timespec deadline_storage;
-    const struct timespec *deadline;
-    ufifo_wait_result_t wait_result = { .data_lock_held = true };
-
-    if (unlikely(size > handle->kfifo.mask + 1)) {
+    const bool writing = op == UFIFO_OP_PUT;
+    ssize_t ret = writing ? __ufifo_validate_writer(handle) : __ufifo_validate_reader(handle);
+    if (ret < 0)
+        return ret;
+    if (writing && unlikely(size > handle->kfifo.mask + 1)) {
         errno = EMSGSIZE;
         return -EMSGSIZE;
     }
 
-    ret = __ufifo_begin_data_operation(handle, wait_type, millisec, &deadline_storage, &deadline);
+    struct timespec storage;
+    const struct timespec *deadline;
+    ret = __ufifo_begin_data_operation(handle, wait, &storage, &deadline);
     if (ret < 0)
         return ret;
-    ret = __ufifo_prepare_write_space(handle, size, wait_type, deadline, &wait_result);
-    if (ret < 0)
-        goto end;
-    ret = __ufifo_publish_data(handle, buf, size, &len);
 
-end:
-    ret = __ufifo_finish_data_operation(handle, &wait_result, ret);
-    return ret < 0 ? ret : (ssize_t)len;
+    ufifo_wait_result_t result = { .data_lock_held = true };
+    if (writing) {
+        ret = __ufifo_prepare_write_space(handle, size, wait.type, deadline, &result);
+        if (ret == 0)
+            ret = __ufifo_publish_data(handle, buf, size);
+    } else {
+        ret = __ufifo_prepare_read(handle, wait.type, deadline, &result);
+        if (ret == 0)
+            ret = __ufifo_copy_data(handle, buf, size, result.length, op == UFIFO_OP_GET);
+    }
+    return __ufifo_finish_data_operation(handle, &result, ret);
 }
 
 ssize_t ufifo_put(ufifo_t *handle, void *buf, size_t size)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_put(handle, buf, size, UFIFO_WAIT_NONE, 0);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_PUT, nonblocking);
 }
 
 ssize_t ufifo_put_block(ufifo_t *handle, void *buf, size_t size)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_put(handle, buf, size, UFIFO_WAIT_BLOCK, 0);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_PUT, blocking);
 }
 
 ssize_t ufifo_put_timeout(ufifo_t *handle, void *buf, size_t size, long millisec)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_put(handle, buf, size, UFIFO_WAIT_TIMED, millisec);
-}
-
-static inline __attribute__((always_inline)) ssize_t
-__ufifo_get(ufifo_t *handle, void *buf, size_t size, ufifo_wait_type_e wait_type, long millisec)
-{
-    int perm_ret = __ufifo_check_read_permission(handle);
-    if (perm_ret < 0)
-        return perm_ret;
-
-    int ret;
-    size_t len = 0;
-    struct timespec deadline_storage;
-    const struct timespec *deadline;
-    ufifo_wait_result_t wait_result = { .data_lock_held = true };
-    ret = __ufifo_begin_data_operation(handle, wait_type, millisec, &deadline_storage, &deadline);
-    if (ret < 0)
-        return ret;
-    if (wait_type == UFIFO_WAIT_NONE) {
-        len = __ufifo_rx_data_len_fast(handle);
-        if (len == 0) {
-            errno = EAGAIN;
-            ret = -EAGAIN;
-            goto end;
-        }
-    } else {
-        ret = __ufifo_wait_for_data(handle, wait_type, deadline, &wait_result);
-        len = wait_result.length;
-        if (ret < 0)
-            goto end;
-    }
-
-    ret = __ufifo_prepare_read_size(handle, &size, len);
-    if (ret < 0) {
-        len = 0;
-        goto end;
-    }
-
-    size_t old_out = ufifo_atomic_load_relaxed(handle->kfifo.out);
-    if (unlikely(handle->hook.recget)) {
-        size_t out = old_out;
-        len = __ufifo_read_hook(handle, out, buf, size);
-        if (len == 0) {
-            errno = EIO;
-            ret = -EIO;
-            goto end;
-        }
-        ufifo_atomic_store_release(handle->kfifo.out, out + len);
-    } else {
-        len = kfifo_out(&handle->kfifo, handle->shm_mem, buf, size);
-    }
-
-    __ufifo_notify_after_consume(handle, old_out);
-
-end:
-    ret = __ufifo_finish_data_operation(handle, &wait_result, ret);
-    return ret < 0 ? ret : (ssize_t)len;
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_PUT, timed_wait(millisec));
 }
 
 ssize_t ufifo_get(ufifo_t *handle, void *buf, size_t size)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_get(handle, buf, size, UFIFO_WAIT_NONE, 0);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_GET, nonblocking);
 }
 
 ssize_t ufifo_get_block(ufifo_t *handle, void *buf, size_t size)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_get(handle, buf, size, UFIFO_WAIT_BLOCK, 0);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_GET, blocking);
 }
 
 ssize_t ufifo_get_timeout(ufifo_t *handle, void *buf, size_t size, long millisec)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_get(handle, buf, size, UFIFO_WAIT_TIMED, millisec);
-}
-
-static inline __attribute__((always_inline)) ssize_t
-__ufifo_peek(ufifo_t *handle, void *buf, size_t size, ufifo_wait_type_e wait_type, long millisec)
-{
-    int perm_ret = __ufifo_check_read_permission(handle);
-    if (perm_ret < 0)
-        return perm_ret;
-
-    int ret = 0;
-    size_t len = 0;
-    struct timespec deadline_storage;
-    const struct timespec *deadline;
-    ufifo_wait_result_t wait_result = { .data_lock_held = true };
-    ret = __ufifo_begin_data_operation(handle, wait_type, millisec, &deadline_storage, &deadline);
-    if (ret < 0)
-        return ret;
-    if (wait_type == UFIFO_WAIT_NONE) {
-        len = __ufifo_rx_data_len_fast(handle);
-        if (len == 0) {
-            errno = EAGAIN;
-            ret = -EAGAIN;
-            goto end;
-        }
-    } else {
-        ret = __ufifo_wait_for_data(handle, wait_type, deadline, &wait_result);
-        len = wait_result.length;
-        if (ret < 0)
-            goto end;
-    }
-
-    ret = __ufifo_prepare_read_size(handle, &size, len);
-    if (ret < 0) {
-        len = 0;
-        goto end;
-    }
-
-    if (unlikely(handle->hook.recget)) {
-        size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
-        len = __ufifo_read_hook(handle, out, buf, size);
-        if (len == 0) {
-            errno = EIO;
-            ret = -EIO;
-            goto end;
-        }
-    } else {
-        len = kfifo_out_peek(&handle->kfifo, handle->shm_mem, buf, size);
-    }
-end:
-    ret = __ufifo_finish_data_operation(handle, &wait_result, ret);
-    return ret < 0 ? ret : (ssize_t)len;
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_GET, timed_wait(millisec));
 }
 
 ssize_t ufifo_peek(ufifo_t *handle, void *buf, size_t size)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_peek(handle, buf, size, UFIFO_WAIT_NONE, 0);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_PEEK, nonblocking);
 }
 
 ssize_t ufifo_peek_block(ufifo_t *handle, void *buf, size_t size)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_peek(handle, buf, size, UFIFO_WAIT_BLOCK, 0);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_PEEK, blocking);
 }
 
 ssize_t ufifo_peek_timeout(ufifo_t *handle, void *buf, size_t size, long millisec)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    return __ufifo_peek(handle, buf, size, UFIFO_WAIT_TIMED, millisec);
+    return __ufifo_transfer(handle, buf, size, UFIFO_OP_PEEK, timed_wait(millisec));
+}
+
+static bool __ufifo_find_tag(ufifo_t *handle, uint32_t tag, bool newest, size_t *position)
+{
+    const size_t in = ufifo_atomic_load_acquire(handle->kfifo.in);
+    size_t pos = *position;
+    bool found = false;
+    while (pos != in) {
+        const size_t len = __ufifo_rx_data_len_at(handle, pos, in);
+        if (len == 0)
+            break;
+        if (__ufifo_peek_tag(handle, pos) == tag) {
+            *position = pos;
+            found = true;
+            if (!newest)
+                break;
+        }
+        pos += len;
+    }
+    if (!found)
+        *position = pos;
+    return found;
 }
 
 static int __ufifo_seek_tag(ufifo_t *handle, uint32_t tag, bool newest)
 {
-    int perm_ret = __ufifo_check_read_permission(handle);
-    if (perm_ret < 0)
-        return perm_ret;
-
-    int ret = -ESPIPE;
-    size_t len, tmp;
-    size_t target_pos = 0;
-    bool found = false;
-
-    int lock_ret = __ufifo_data_lock(handle);
-    if (lock_ret < 0) {
-        errno = -lock_ret;
-        return lock_ret;
-    }
-    tmp = ufifo_atomic_load_relaxed(handle->kfifo.out);
-    size_t in_val = ufifo_atomic_load_acquire(handle->kfifo.in);
-    while (tmp != in_val) {
-        len = __ufifo_rx_data_len_at(handle, tmp, in_val);
-        if (len == 0)
-            break;
-        if (__ufifo_peek_tag(handle, tmp) == tag) {
-            found = true;
-            target_pos = tmp;
-            if (!newest)
-                break;
-        }
-        tmp += len;
+    int ret = __ufifo_validate_reader(handle);
+    if (ret < 0)
+        return ret;
+    ret = __ufifo_data_lock(handle);
+    if (ret < 0) {
+        errno = -ret;
+        return ret;
     }
 
-    if (found) {
-        tmp = target_pos;
-        ret = 0;
-    } else {
+    const size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
+    size_t position = out;
+    const bool found = __ufifo_find_tag(handle, tag, newest, &position);
+    ufifo_atomic_store_release(handle->kfifo.out, position);
+    __ufifo_notify_after_consume(handle, out);
+    ret = __ufifo_data_unlock(handle);
+    if (ret == 0 && !found)
         ret = -ESPIPE;
-    }
-
-    size_t old_out = ufifo_atomic_load_relaxed(handle->kfifo.out);
-    ufifo_atomic_store_release(handle->kfifo.out, tmp);
-    __ufifo_notify_after_consume(handle, old_out);
-
-    int unlock_ret = __ufifo_data_unlock(handle);
-    if (unlock_ret < 0) {
-        errno = -unlock_ret;
-        return unlock_ret;
-    }
     if (ret < 0)
         errno = -ret;
     return ret;
@@ -390,16 +297,10 @@ static int __ufifo_seek_tag(ufifo_t *handle, uint32_t tag, bool newest)
 
 int ufifo_oldest(ufifo_t *handle, uint32_t tag)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
     return __ufifo_seek_tag(handle, tag, false);
 }
 
 int ufifo_newest(ufifo_t *handle, uint32_t tag)
 {
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
     return __ufifo_seek_tag(handle, tag, true);
 }

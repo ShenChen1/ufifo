@@ -15,6 +15,7 @@ namespace {
 constexpr size_t kCapacity = 64;
 constexpr size_t kRequestedSpace = 4;
 constexpr size_t kMaximumWaitCalls = 16;
+constexpr long kOperationTimeoutMs = 2000;
 enum class Direction { Rx, SoleTx, SharedTx };
 enum class Event { Arm, Unlock, Wait, Relock };
 using Configuration = std::tuple<Direction, ufifo_wait_type_e>;
@@ -105,16 +106,11 @@ class UfifoWaitProtocolTest : public ::testing::TestWithParam<Configuration> {
         }
     }
 
-    int Run(ufifo_wait_type_e wait_type)
-    {
-        if (IsRx())
-            return __ufifo_wait_for_data(&handle_, wait_type, script_.deadline, &result_);
-        return __ufifo_wait_for_space(&handle_, kRequestedSpace, wait_type, script_.deadline, &result_);
-    }
-
     int Run()
     {
-        return Run(std::get<1>(GetParam()));
+        if (IsRx())
+            return __ufifo_wait_for_data(&handle_, script_.deadline, &result_);
+        return __ufifo_wait_for_space(&handle_, kRequestedSpace, std::get<1>(GetParam()), script_.deadline, &result_);
     }
 
     ssize_t RunOperation()
@@ -122,9 +118,13 @@ class UfifoWaitProtocolTest : public ::testing::TestWithParam<Configuration> {
         script_.lock_held = false;
         script_.capture_initial_deadline = true;
         char buffer[kRequestedSpace] = {};
+        if (std::get<1>(GetParam()) == UFIFO_WAIT_NONE) {
+            return IsRx() ? ufifo_get(&handle_, buffer, sizeof(buffer))
+                          : ufifo_put(&handle_, buffer, sizeof(buffer));
+        }
         if (std::get<1>(GetParam()) == UFIFO_WAIT_TIMED) {
-            return IsRx() ? ufifo_get_timeout(&handle_, buffer, sizeof(buffer), 2000)
-                          : ufifo_put_timeout(&handle_, buffer, sizeof(buffer), 2000);
+            return IsRx() ? ufifo_get_timeout(&handle_, buffer, sizeof(buffer), kOperationTimeoutMs)
+                          : ufifo_put_timeout(&handle_, buffer, sizeof(buffer), kOperationTimeoutMs);
         }
         return IsRx() ? ufifo_get_block(&handle_, buffer, sizeof(buffer))
                       : ufifo_put_block(&handle_, buffer, sizeof(buffer));
@@ -155,7 +155,7 @@ class UfifoWaitProtocolTest : public ::testing::TestWithParam<Configuration> {
     ufifo_ctrl_t *ctrl_ = nullptr;
     ufifo_t handle_ = {};
     timespec deadline_ = { 123, 456 };
-    ufifo_wait_result_t result_ = { 0, true };
+    ufifo_wait_result_t result_ = { SIZE_MAX, true };
     std::array<char, kCapacity> data_{};
     WaitScript script_;
 };
@@ -168,11 +168,62 @@ TEST_P(UfifoWaitProtocolTest, ReadyPredicateNeverArmsOrUnlocks)
     EXPECT_TRUE(script_.events.empty());
 }
 
-TEST_P(UfifoWaitProtocolTest, NonblockingFailureNeverArmsOrUnlocks)
+class UfifoNonblockingOperationTest : public UfifoWaitProtocolTest {};
+
+TEST_P(UfifoNonblockingOperationTest, UnavailableReturnsEagainEvenIfFinalUnlockFails)
 {
-    EXPECT_EQ(-EAGAIN, Run(UFIFO_WAIT_NONE));
-    ExpectError(EAGAIN, true);
-    EXPECT_TRUE(script_.events.empty());
+    script_.unlock_result = -EPERM;
+    EXPECT_EQ(-EAGAIN, RunOperation());
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ((std::vector<Event>{ Event::Relock, Event::Unlock }), script_.events);
+}
+
+TEST_P(UfifoWaitProtocolTest, SuccessfulTransferReportsFinalUnlockFailure)
+{
+    PublishReady();
+    script_.unlock_result = -EPERM;
+    EXPECT_EQ(-EPERM, RunOperation());
+    EXPECT_EQ(EPERM, errno);
+    EXPECT_EQ((std::vector<Event>{ Event::Relock, Event::Unlock }), script_.events);
+    EXPECT_EQ(IsRx() ? 1U : kCapacity + kRequestedSpace,
+              ufifo_atomic_load_acquire(IsRx() ? handle_.kfifo.out : handle_.kfifo.in));
+}
+
+class UfifoPeekOperationTest : public UfifoWaitProtocolTest {
+  protected:
+    ssize_t PeekByte(char &output)
+    {
+        script_.lock_held = false;
+        script_.capture_initial_deadline = true;
+        if (std::get<1>(GetParam()) == UFIFO_WAIT_TIMED)
+            return ufifo_peek_timeout(&handle_, &output, 1, kOperationTimeoutMs);
+        return ufifo_peek_block(&handle_, &output, 1);
+    }
+};
+
+TEST_P(UfifoPeekOperationTest, WaitsForPublicationWithoutConsuming)
+{
+    script_.after_arm = [&] { PublishReady(); };
+    data_.front() = 'p';
+    char output = 0;
+    EXPECT_EQ(1, PeekByte(output));
+    EXPECT_EQ('p', output);
+    EXPECT_EQ(0U, ufifo_atomic_load_acquire(handle_.kfifo.out));
+    EXPECT_EQ((std::vector<Event>{ Event::Relock, Event::Arm, Event::Unlock }), script_.events);
+}
+
+TEST_P(UfifoPeekOperationTest, RejectsShortBufferForRecordPublishedAfterArm)
+{
+    constexpr size_t kRecordSize = 2;
+    data_.front() = kRecordSize;
+    handle_.hook.recsize = [](uint8_t *first, size_t, uint8_t *) { return size_t(*first); };
+    script_.after_arm = [&] { ufifo_atomic_store_release(&ctrl_->in, kRecordSize); };
+    char output = 0;
+    EXPECT_EQ(-ENOBUFS, PeekByte(output));
+    EXPECT_EQ(ENOBUFS, errno);
+    EXPECT_EQ(0, output);
+    EXPECT_EQ(0U, ufifo_atomic_load_relaxed(handle_.kfifo.out));
+    EXPECT_EQ((std::vector<Event>{ Event::Relock, Event::Arm, Event::Unlock }), script_.events);
 }
 
 TEST_P(UfifoWaitProtocolTest, PublicationAfterArmSkipsSleep)
@@ -207,15 +258,9 @@ TEST_P(UfifoWaitProtocolTest, SpuriousReturnRechecksPredicateAndReusesDeadline)
     };
     EXPECT_EQ(0, Run());
     ExpectReady();
-    EXPECT_EQ((std::vector<Event>{ Event::Arm,
-                                   Event::Unlock,
-                                   Event::Wait,
-                                   Event::Relock,
-                                   Event::Arm,
-                                   Event::Unlock,
-                                   Event::Wait,
-                                   Event::Relock }),
-              script_.events);
+    const std::vector<Event> twice{ Event::Arm, Event::Unlock, Event::Wait, Event::Relock,
+                                    Event::Arm, Event::Unlock, Event::Wait, Event::Relock };
+    EXPECT_EQ(twice, script_.events);
     EXPECT_EQ((std::vector<uint32_t>{ 41U, 41U }), script_.expected_epochs);
 }
 
@@ -388,21 +433,23 @@ TEST_P(UfifoSharedWriterTest, ArmedReaderProgressDoesNotRequireAnExactCacheHit)
     ExpectOneWait();
 }
 
-INSTANTIATE_TEST_SUITE_P(SharedTx, UfifoSharedWriterTest,
-                         ::testing::Combine(::testing::Values(Direction::SharedTx),
-                                            ::testing::Values(UFIFO_WAIT_BLOCK, UFIFO_WAIT_TIMED)));
+std::string WaitName(const ::testing::TestParamInfo<Configuration> &info)
+{
+    const Direction direction = std::get<0>(info.param);
+    const std::string name = direction == Direction::Rx ? "Rx" : direction == Direction::SoleTx ? "SoleTx" : "SharedTx";
+    return name + (std::get<1>(info.param) == UFIFO_WAIT_TIMED ? "Timed" : "Block");
+}
 
-INSTANTIATE_TEST_SUITE_P(DirectionsAndWaitTypes,
-                         UfifoWaitProtocolTest,
-                         ::testing::Combine(::testing::Values(Direction::Rx, Direction::SoleTx, Direction::SharedTx),
-                                            ::testing::Values(UFIFO_WAIT_BLOCK, UFIFO_WAIT_TIMED)),
-                         [](const ::testing::TestParamInfo<Configuration> &info) {
-                             const Direction direction = std::get<0>(info.param);
-                             const std::string name = direction == Direction::Rx       ? "Rx"
-                                                      : direction == Direction::SoleTx ? "SoleTx"
-                                                                                       : "SharedTx";
-                             return name + (std::get<1>(info.param) == UFIFO_WAIT_TIMED ? "Timed" : "Block");
-                         });
+const auto kWaitTypes = ::testing::Values(UFIFO_WAIT_BLOCK, UFIFO_WAIT_TIMED);
+const auto kDirections = ::testing::Values(Direction::Rx, Direction::SoleTx, Direction::SharedTx);
+const auto kSharedTx = ::testing::Combine(::testing::Values(Direction::SharedTx), kWaitTypes);
+INSTANTIATE_TEST_SUITE_P(Nonblocking, UfifoNonblockingOperationTest,
+                         ::testing::Combine(kDirections, ::testing::Values(UFIFO_WAIT_NONE)));
+INSTANTIATE_TEST_SUITE_P(Peek, UfifoPeekOperationTest,
+                         ::testing::Combine(::testing::Values(Direction::Rx), kWaitTypes), WaitName);
+INSTANTIATE_TEST_SUITE_P(SharedTx, UfifoSharedWriterTest, kSharedTx);
+INSTANTIATE_TEST_SUITE_P(DirectionsAndWaitTypes, UfifoWaitProtocolTest, ::testing::Combine(kDirections, kWaitTypes),
+                         WaitName);
 
 } // namespace
 
@@ -456,6 +503,7 @@ extern "C" int __wrap___ufifo_data_lock_until(ufifo_t *handle, const timespec *d
     EXPECT_EQ(script.handle, handle);
     EXPECT_FALSE(script.lock_held);
     if (script.capture_initial_deadline) {
+        EXPECT_EQ(script.deadline != nullptr, deadline != nullptr);
         script.deadline = deadline;
         script.deadline_value = deadline == nullptr ? timespec{} : *deadline;
         script.capture_initial_deadline = false;

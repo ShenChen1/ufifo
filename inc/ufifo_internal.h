@@ -52,24 +52,6 @@ struct ufifo {
 int __ufifo_process_identity_init(void);
 pid_t __ufifo_process_pid(void);
 
-static inline int __ufifo_check_write_permission(const ufifo_t *handle)
-{
-    if (unlikely(handle->role_type == UFIFO_ROLE_CONSUMER)) {
-        errno = EPERM;
-        return -EPERM;
-    }
-    return 0;
-}
-
-static inline int __ufifo_check_read_permission(const ufifo_t *handle)
-{
-    if (unlikely(handle->role_type == UFIFO_ROLE_PRODUCER)) {
-        errno = EPERM;
-        return -EPERM;
-    }
-    return 0;
-}
-
 static inline int __ufifo_validate_handle(const ufifo_t *handle)
 {
     int error = 0;
@@ -80,6 +62,30 @@ static inline int __ufifo_validate_handle(const ufifo_t *handle)
     if (error != 0)
         errno = error;
     return -error;
+}
+
+static inline int __ufifo_validate_writer(const ufifo_t *handle)
+{
+    int ret = __ufifo_validate_handle(handle);
+    if (ret < 0)
+        return ret;
+    if (unlikely(handle->role_type == UFIFO_ROLE_CONSUMER)) {
+        errno = EPERM;
+        return -EPERM;
+    }
+    return 0;
+}
+
+static inline int __ufifo_validate_reader(const ufifo_t *handle)
+{
+    int ret = __ufifo_validate_handle(handle);
+    if (ret < 0)
+        return ret;
+    if (unlikely(handle->role_type == UFIFO_ROLE_PRODUCER)) {
+        errno = EPERM;
+        return -EPERM;
+    }
+    return 0;
 }
 
 /* ufifo_sync.c */
@@ -111,11 +117,7 @@ int __ufifo_wait_for_space(
     ufifo_wait_type_e wait_type,
     const struct timespec *deadline,
     ufifo_wait_result_t *result);
-int __ufifo_wait_for_data(
-    ufifo_t *handle,
-    ufifo_wait_type_e wait_type,
-    const struct timespec *deadline,
-    ufifo_wait_result_t *result);
+int __ufifo_wait_for_data(ufifo_t *handle, const struct timespec *deadline, ufifo_wait_result_t *result);
 
 /* ufifo_init.c */
 /* Caller must hold ctrl_mutex. Revalidates liveness immediately before mutation. */

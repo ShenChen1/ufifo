@@ -68,24 +68,19 @@ int __ufifo_reset_cursors(ufifo_t *handle)
     return __ufifo_ctrl_unlock(handle);
 }
 
-static int __ufifo_recover_data_lock(ufifo_t *handle, int ret)
+static __attribute__((cold)) int __ufifo_recover_data_lock(ufifo_t *handle)
 {
-    if (ret == EOWNERDEAD) {
-        int recovery_ret = __ufifo_reset_cursors(handle);
-        if (recovery_ret == 0)
-            recovery_ret = -pthread_mutex_consistent(&handle->ctrl->data_mutex);
-        if (recovery_ret == 0) {
-            __ufifo_notify_readers(handle);
-            __ufifo_notify_writers(handle);
-        }
-        int unlock_ret = pthread_mutex_unlock(&handle->ctrl->data_mutex);
-        if (recovery_ret != 0)
-            return recovery_ret;
-        if (unlock_ret != 0)
-            return -unlock_ret;
-        return -EOWNERDEAD;
+    int recovery_ret = __ufifo_reset_cursors(handle);
+    if (recovery_ret == 0)
+        recovery_ret = -pthread_mutex_consistent(&handle->ctrl->data_mutex);
+    if (recovery_ret == 0) {
+        __ufifo_notify_readers(handle);
+        __ufifo_notify_writers(handle);
     }
-    return ret == 0 ? 0 : -ret;
+    const int unlock_ret = pthread_mutex_unlock(&handle->ctrl->data_mutex);
+    if (recovery_ret != 0)
+        return recovery_ret;
+    return unlock_ret == 0 ? -EOWNERDEAD : -unlock_ret;
 }
 
 int __ufifo_data_lock_until(ufifo_t *handle, const struct timespec *deadline)
@@ -95,7 +90,9 @@ int __ufifo_data_lock_until(ufifo_t *handle, const struct timespec *deadline)
 
     int ret = deadline == NULL ? pthread_mutex_lock(&handle->ctrl->data_mutex)
                                : pthread_mutex_clocklock(&handle->ctrl->data_mutex, CLOCK_MONOTONIC, deadline);
-    return __ufifo_recover_data_lock(handle, ret);
+    if (ret == EOWNERDEAD)
+        return __ufifo_recover_data_lock(handle);
+    return -ret;
 }
 
 int __ufifo_data_lock(ufifo_t *handle)

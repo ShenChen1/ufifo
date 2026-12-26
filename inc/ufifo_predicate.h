@@ -43,15 +43,8 @@ static inline size_t __ufifo_rx_data_len_fast(ufifo_t *handle)
     return __ufifo_rx_data_len_at(handle, out, in);
 }
 
+/* Both the initial check and the post-arm recheck use SC loads of in. */
 static inline size_t __ufifo_rx_data_len_for_wait(ufifo_t *handle)
-{
-    const size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
-    const size_t in = ufifo_atomic_load_seq_cst(handle->kfifo.in);
-    return __ufifo_rx_data_len_at(handle, out, in);
-}
-
-/* Keep this SC even if the ordinary fast predicate uses acquire. */
-static inline size_t __ufifo_rx_data_len_after_arm(ufifo_t *handle)
 {
     const size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
     const size_t in = ufifo_atomic_load_seq_cst(handle->kfifo.in);

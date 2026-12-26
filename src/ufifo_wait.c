@@ -56,6 +56,16 @@ static size_t __ufifo_refresh_write_space(ufifo_t *handle, size_t size)
     return __ufifo_tx_available_fast(handle);
 }
 
+static inline int __ufifo_finish_wait(ufifo_wait_result_t *result, size_t len, int ret)
+{
+    if (ret) {
+        errno = ret > 0 ? ret : -ret;
+        len = 0;
+    }
+    result->length = len;
+    return ret;
+}
+
 int __ufifo_wait_for_space(
     ufifo_t *handle,
     size_t size,
@@ -83,43 +93,23 @@ int __ufifo_wait_for_space(
             break;
     }
 
-    if (ret) {
-        errno = ret > 0 ? ret : -ret;
-        len = 0;
-    }
-    result->length = len;
-    return ret;
+    return __ufifo_finish_wait(result, len, ret);
 }
 
-int __ufifo_wait_for_data(
-    ufifo_t *handle,
-    ufifo_wait_type_e wait_type,
-    const struct timespec *deadline,
-    ufifo_wait_result_t *result)
+int __ufifo_wait_for_data(ufifo_t *handle, const struct timespec *deadline, ufifo_wait_result_t *result)
 {
     int ret = 0;
     size_t len = 0;
     ufifo_atomic_uint32_t *wait_word = __ufifo_rx_wait_word(handle);
 
     while ((len = __ufifo_rx_data_len_for_wait(handle)) == 0) {
-        if (wait_type == UFIFO_WAIT_NONE) {
-            ret = -EAGAIN;
-            break;
-        }
-
         const uint32_t expected = __ufifo_wait_arm(wait_word);
-        len = __ufifo_rx_data_len_after_arm(handle);
-        if (len > 0)
+        if (__ufifo_rx_data_len_for_wait(handle) != 0)
             continue;
         ret = __ufifo_wait_on_word(handle, wait_word, expected, deadline, result);
         if (ret)
             break;
     }
 
-    if (ret) {
-        errno = ret > 0 ? ret : -ret;
-        len = 0;
-    }
-    result->length = len;
-    return ret;
+    return __ufifo_finish_wait(result, len, ret);
 }

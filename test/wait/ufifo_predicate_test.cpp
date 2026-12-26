@@ -42,11 +42,11 @@ class UfifoPredicateTest : public ::testing::TestWithParam<ufifo_data_mode_e> {
 TEST_P(UfifoPredicateTest, EmptyPredicatesOnlyReadState)
 {
     EXPECT_EQ(0U, __ufifo_rx_data_len_fast(fifo_));
+    EXPECT_EQ(0U, __ufifo_rx_data_len_for_wait(fifo_));
     EXPECT_EQ(kPredicateCapacity, __ufifo_tx_available_fast(fifo_));
     const uint32_t rx_epoch = __ufifo_wait_arm(__ufifo_rx_wait_word(fifo_));
     const uint32_t tx_epoch = __ufifo_wait_arm(__ufifo_tx_wait_word(fifo_));
     EXPECT_EQ(0U, __ufifo_rx_data_len_for_wait(fifo_));
-    EXPECT_EQ(0U, __ufifo_rx_data_len_after_arm(fifo_));
     EXPECT_EQ(kPredicateCapacity, __ufifo_tx_available_after_arm(fifo_));
     EXPECT_EQ(0U, ufifo_atomic_load_acquire(fifo_->kfifo.in));
     EXPECT_EQ(0U, ufifo_atomic_load_acquire(fifo_->kfifo.out));
@@ -62,7 +62,7 @@ TEST_P(UfifoPredicateTest, FullBufferHasDataAndNoWriteSpace)
     EXPECT_EQ(0U, __ufifo_tx_available_fast(fifo_));
     __ufifo_wait_arm(__ufifo_rx_wait_word(fifo_));
     __ufifo_wait_arm(__ufifo_tx_wait_word(fifo_));
-    EXPECT_EQ(1U, __ufifo_rx_data_len_after_arm(fifo_));
+    EXPECT_EQ(1U, __ufifo_rx_data_len_for_wait(fifo_));
     EXPECT_EQ(0U, __ufifo_tx_available_after_arm(fifo_));
     EXPECT_EQ(-EAGAIN, ufifo_put(fifo_, data, 1));
     EXPECT_EQ(1, ufifo_get(fifo_, data, 1));
@@ -76,7 +76,7 @@ TEST_P(UfifoPredicateTest, RecordLengthAndSmallBufferFailureArePreserved)
     ASSERT_EQ(static_cast<ssize_t>(sizeof(record)), ufifo_put(fifo_, record, sizeof(record)));
     EXPECT_EQ(sizeof(record), __ufifo_rx_data_len_fast(fifo_));
     __ufifo_wait_arm(__ufifo_rx_wait_word(fifo_));
-    EXPECT_EQ(sizeof(record), __ufifo_rx_data_len_after_arm(fifo_));
+    EXPECT_EQ(sizeof(record), __ufifo_rx_data_len_for_wait(fifo_));
     char output[12] = {};
     EXPECT_EQ(-ENOBUFS, ufifo_get(fifo_, output, 4));
     EXPECT_EQ(sizeof(record), __ufifo_rx_data_len_fast(fifo_));
@@ -97,7 +97,7 @@ TEST_P(UfifoPredicateTest, IndexWrapPreservesCapacityAndReadiness)
     EXPECT_EQ(8U, ufifo_atomic_load_acquire(fifo_->kfifo.in));
     __ufifo_wait_arm(__ufifo_rx_wait_word(fifo_));
     __ufifo_wait_arm(__ufifo_tx_wait_word(fifo_));
-    EXPECT_EQ(1U, __ufifo_rx_data_len_after_arm(fifo_));
+    EXPECT_EQ(1U, __ufifo_rx_data_len_for_wait(fifo_));
     EXPECT_EQ(kPredicateCapacity - sizeof(data), __ufifo_tx_available_after_arm(fifo_));
     EXPECT_EQ(static_cast<ssize_t>(sizeof(data)), ufifo_get(fifo_, data, sizeof(data)));
     EXPECT_EQ(0U, __ufifo_rx_data_len_fast(fifo_));

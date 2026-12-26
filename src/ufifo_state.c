@@ -6,14 +6,19 @@
 
 #include "utils.h"
 
-static int __ufifo_length_result(size_t length, ssize_t *result)
+static ssize_t __ufifo_length_result(size_t length)
 {
-    if (length > SSIZE_MAX) {
-        errno = EOVERFLOW;
-        return -EOVERFLOW;
-    }
-    *result = (ssize_t)length;
-    return 0;
+    return length > SSIZE_MAX ? -EOVERFLOW : (ssize_t)length;
+}
+
+static ssize_t __ufifo_finish_length(ufifo_t *handle, ssize_t length)
+{
+    const int ret = __ufifo_data_unlock(handle);
+    if (length >= 0 && ret < 0)
+        length = ret;
+    if (length < 0)
+        errno = (int)-length;
+    return length;
 }
 
 ssize_t ufifo_size(ufifo_t *handle)
@@ -59,7 +64,6 @@ int ufifo_reset(ufifo_t *handle)
 
 ssize_t ufifo_len(ufifo_t *handle)
 {
-    ssize_t result;
     int ret = __ufifo_validate_handle(handle);
     if (ret < 0)
         return ret;
@@ -69,75 +73,36 @@ ssize_t ufifo_len(ufifo_t *handle)
         errno = -ret;
         return ret;
     }
-    size_t len = ufifo_atomic_load_relaxed(handle->kfifo.in) - ufifo_atomic_load_relaxed(handle->kfifo.out);
-    ret = __ufifo_length_result(len, &result);
-    if (ret == 0)
-        ret = __ufifo_data_unlock(handle);
-    else
-        __ufifo_data_unlock(handle);
+    const size_t len = ufifo_atomic_load_relaxed(handle->kfifo.in) - ufifo_atomic_load_relaxed(handle->kfifo.out);
+    return __ufifo_finish_length(handle, __ufifo_length_result(len));
+}
+
+static ssize_t __ufifo_next_length(ufifo_t *handle, bool consume)
+{
+    int ret = __ufifo_validate_reader(handle);
+    if (ret < 0)
+        return ret;
+    ret = __ufifo_data_lock(handle);
     if (ret < 0) {
         errno = -ret;
         return ret;
     }
-    return result;
+    const size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
+    const size_t in = ufifo_atomic_load_acquire(handle->kfifo.in);
+    const ssize_t len = __ufifo_length_result(__ufifo_rx_data_len_at(handle, out, in));
+    if (consume && len >= 0) {
+        ufifo_atomic_store_release(handle->kfifo.out, out + (size_t)len);
+        __ufifo_notify_after_consume(handle, out);
+    }
+    return __ufifo_finish_length(handle, len);
 }
 
 ssize_t ufifo_skip(ufifo_t *handle)
 {
-    ssize_t result;
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    ret = __ufifo_check_read_permission(handle);
-    if (ret < 0)
-        return ret;
-
-    ret = __ufifo_data_lock(handle);
-    if (ret < 0) {
-        errno = -ret;
-        return ret;
-    }
-    size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
-    size_t len = __ufifo_rx_data_len_at(handle, out, ufifo_atomic_load_acquire(handle->kfifo.in));
-    ret = __ufifo_length_result(len, &result);
-    if (ret < 0) {
-        __ufifo_data_unlock(handle);
-        return ret;
-    }
-    ufifo_atomic_store_release(handle->kfifo.out, out + len);
-    __ufifo_notify_after_consume(handle, out);
-    ret = __ufifo_data_unlock(handle);
-    if (ret < 0) {
-        errno = -ret;
-        return ret;
-    }
-    return result;
+    return __ufifo_next_length(handle, true);
 }
 
 ssize_t ufifo_peek_len(ufifo_t *handle)
 {
-    ssize_t result;
-    int ret = __ufifo_validate_handle(handle);
-    if (ret < 0)
-        return ret;
-    ret = __ufifo_check_read_permission(handle);
-    if (ret < 0)
-        return ret;
-
-    ret = __ufifo_data_lock(handle);
-    if (ret < 0) {
-        errno = -ret;
-        return ret;
-    }
-    size_t len = __ufifo_rx_data_len_fast(handle);
-    ret = __ufifo_length_result(len, &result);
-    if (ret == 0)
-        ret = __ufifo_data_unlock(handle);
-    else
-        __ufifo_data_unlock(handle);
-    if (ret < 0) {
-        errno = -ret;
-        return ret;
-    }
-    return result;
+    return __ufifo_next_length(handle, false);
 }
