@@ -109,3 +109,5 @@ target_include_directories(ufifo_bench PRIVATE
 )
 target_compile_options(ufifo_bench PRIVATE -g -O3 -flto -Wall -Werror)
 target_link_options(ufifo_bench PRIVATE -flto)
+
+include(Stability)

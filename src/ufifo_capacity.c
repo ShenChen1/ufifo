@@ -2,12 +2,13 @@
 
 static size_t __ufifo_min_out(ufifo_t *handle)
 {
-    size_t in_val = ufifo_atomic_load_acquire(handle->kfifo.in);
+    /* A scan missing a new reader must not free data beyond its final start. */
+    size_t in_val = ufifo_atomic_load_seq_cst(handle->kfifo.in);
     ssize_t max_distance = 0;
     size_t min_out = in_val;
 
     for (size_t i = 0; i < handle->ctrl->max_users; i++) {
-        if (ufifo_atomic_load_acquire(&handle->ctrl->users[i].active)) {
+        if (ufifo_atomic_load_seq_cst(&handle->ctrl->users[i].active)) {
             size_t out = ufifo_atomic_load_acquire(&handle->ctrl->users[i].out);
             ssize_t distance = (ssize_t)(in_val - out);
             if (distance > max_distance) {

@@ -46,9 +46,12 @@ int ufifo_reset(ufifo_t *handle)
         errno = -ret;
         return ret;
     }
-    __ufifo_reset_data_locked(handle);
-    __ufifo_notify_writers(handle);
-    ret = __ufifo_data_unlock(handle);
+    ret = __ufifo_reset_cursors(handle);
+    if (ret == 0)
+        __ufifo_notify_writers(handle);
+    const int unlock_ret = __ufifo_data_unlock(handle);
+    if (ret == 0)
+        ret = unlock_ret;
     if (ret < 0)
         errno = -ret;
     return ret;

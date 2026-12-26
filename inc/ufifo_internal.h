@@ -88,6 +88,7 @@ int __ufifo_ctrl_unlock(ufifo_t *handle);
 int __ufifo_data_lock(ufifo_t *handle);
 int __ufifo_data_lock_until(ufifo_t *handle, const struct timespec *deadline);
 int __ufifo_data_unlock(ufifo_t *handle);
+int __ufifo_reset_cursors(ufifo_t *handle);
 int __ufifo_ofd_lock(int fd, size_t user_id);
 int __ufifo_ofd_unlock(int fd, size_t user_id);
 int __ufifo_is_user_dead(int fd, size_t user_id);

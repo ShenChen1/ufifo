@@ -39,6 +39,13 @@ static int __ufifo_register_slot(ufifo_t *handle, size_t user_id, pid_t pid)
         ufifo_atomic_store_relaxed(&ctrl->users[user_id].out, ufifo_atomic_load_relaxed(&ctrl->in));
     ctrl->users[user_id].pid = pid;
     ufifo_atomic_store_release(&ctrl->users[user_id].active, true);
+    if (ctrl->data_mode == UFIFO_DATA_SHARED) {
+        /* A scan that missed active may have reused the provisional cursor.
+         * Pair with the ordered in/active snapshot before admitting reads. */
+        ufifo_atomic_thread_fence_seq_cst();
+        const size_t start = ufifo_atomic_load_seq_cst(&ctrl->in);
+        ufifo_atomic_store_release(&ctrl->users[user_id].out, start);
+    }
     ctrl->num_users++;
     return 0;
 }
@@ -232,34 +239,26 @@ static int __ufifo_register_handle(ufifo_t *handle, bool initialize)
     size_t user_id;
     int ret;
 
-    if (handle->role_type != UFIFO_ROLE_PRODUCER) {
-        ret = __ufifo_ctrl_lock(handle);
-        if (ret < 0)
-            return ret;
-        ret = __ufifo_register(handle, &user_id);
-        int unlock_ret = __ufifo_ctrl_unlock(handle);
-        if (ret < 0)
-            return ret;
-        if (unlock_ret < 0)
-            return unlock_ret;
-        handle->user_id = user_id;
-        handle->registered = true;
-    } else {
+    if (handle->role_type == UFIFO_ROLE_PRODUCER) {
         handle->user_id = SIZE_MAX;
-        handle->registered = false;
+        return __ufifo_configure_data(handle, initialize);
     }
 
-    ret = __ufifo_configure_data(handle, initialize);
-    if (ret < 0) {
-        if (handle->registered && __ufifo_ctrl_lock(handle) == 0) {
-            __ufifo_unregister(handle);
-            __ufifo_ctrl_unlock(handle);
-        }
+    ret = __ufifo_ctrl_lock(handle);
+    if (ret < 0)
         return ret;
+    ret = __ufifo_register(handle, &user_id);
+    if (ret == 0) {
+        handle->user_id = user_id;
+        handle->registered = true;
+        ret = __ufifo_configure_data(handle, initialize);
+        if (ret < 0)
+            __ufifo_unregister(handle);
+        else if (__ufifo_is_shared(handle) && __ufifo_update_cached_min_out(handle))
+            __ufifo_notify_writers(handle);
     }
-    if (__ufifo_is_shared(handle) && handle->registered && __ufifo_update_cached_min_out(handle))
-        __ufifo_notify_writers(handle);
-    return 0;
+    const int unlock_ret = __ufifo_ctrl_unlock(handle);
+    return ret < 0 ? ret : unlock_ret;
 }
 
 static void __ufifo_unmap(ufifo_t *handle)

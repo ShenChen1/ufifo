@@ -53,18 +53,34 @@ int __ufifo_ctrl_unlock(ufifo_t *handle)
     return ret == 0 ? 0 : -ret;
 }
 
+/* Hold data before control. A concurrent registration or capacity refresh
+ * under control must finish before resetting the shared cursor generation. */
+int __ufifo_reset_cursors(ufifo_t *handle)
+{
+    if (!__ufifo_is_shared(handle)) {
+        __ufifo_reset_data_locked(handle);
+        return 0;
+    }
+    const int ret = __ufifo_ctrl_lock(handle);
+    if (ret < 0)
+        return ret;
+    __ufifo_reset_data_locked(handle);
+    return __ufifo_ctrl_unlock(handle);
+}
+
 static int __ufifo_recover_data_lock(ufifo_t *handle, int ret)
 {
     if (ret == EOWNERDEAD) {
-        __ufifo_reset_data_locked(handle);
-        int consistent_ret = pthread_mutex_consistent(&handle->ctrl->data_mutex);
-        if (consistent_ret == 0) {
+        int recovery_ret = __ufifo_reset_cursors(handle);
+        if (recovery_ret == 0)
+            recovery_ret = -pthread_mutex_consistent(&handle->ctrl->data_mutex);
+        if (recovery_ret == 0) {
             __ufifo_notify_readers(handle);
             __ufifo_notify_writers(handle);
         }
         int unlock_ret = pthread_mutex_unlock(&handle->ctrl->data_mutex);
-        if (consistent_ret != 0)
-            return -consistent_ret;
+        if (recovery_ret != 0)
+            return recovery_ret;
         if (unlock_ret != 0)
             return -unlock_ret;
         return -EOWNERDEAD;
