@@ -12,7 +12,7 @@ class FaultInjectionTest : public ::testing::Test {
 
     std::string UniqueName(const char *suffix)
     {
-        std::string name = std::string("/ufifo_fi_") + suffix;
+        std::string name = "/ufifo_fi_" + GenerateName(suffix);
         shm_names_.push_back(name);
         return name;
     }
@@ -40,6 +40,12 @@ class FaultInjectionTest : public ::testing::Test {
   protected:
     std::vector<std::string> shm_names_;
 };
+
+TEST_F(FaultInjectionTest, RepeatedScenariosUseDistinctObjects)
+{
+    const std::string first = UniqueName("isolation");
+    EXPECT_NE(first, UniqueName("isolation"));
+}
 
 TEST_F(FaultInjectionTest, ReaderCrashRecovery)
 {

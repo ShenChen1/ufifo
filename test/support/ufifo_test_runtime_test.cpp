@@ -1,6 +1,17 @@
 #include "ufifo_test_support.hpp"
 
 #include <cstdlib>
+#include <set>
+
+TEST(UfifoTestRuntimeTest, ParameterNamesMatchTheTestFilter)
+{
+    const TestParam param{ DataFormat::TAG, DataMode::SHARED, UFIFO_LOCK_PROCESS };
+    EXPECT_EQ("Tag_Shared_ProcessLock", testing::PrintToString(param));
+    std::set<std::string> names;
+    for (const auto &item : ALL_COMBINATIONS)
+        names.insert(testing::PrintToString(item));
+    EXPECT_EQ(ALL_COMBINATIONS_COUNT, names.size());
+}
 
 TEST(UfifoTestRuntimeTest, FirstFailurePreservesFirstError)
 {

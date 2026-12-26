@@ -1,3 +1,5 @@
+#include <future>
+
 #include "ufifo_test_support.hpp"
 
 #include <dirent.h>
@@ -57,10 +59,20 @@ ufifo_init_t MakeCoreOptions(ufifo_lock_e lock, ufifo_data_mode_e mode)
     return init;
 }
 
-double ElapsedMilliseconds(const std::chrono::steady_clock::time_point &start,
-                           const std::chrono::steady_clock::time_point &end)
+std::future<ssize_t> StartTimedRead(ufifo_t *fifo, std::chrono::milliseconds timeout)
 {
-    return std::chrono::duration<double, std::milli>(end - start).count();
+    return std::async(std::launch::async, [fifo, timeout] {
+        char output = 0;
+        return ufifo_get_timeout(fifo, &output, 1, timeout.count());
+    });
+}
+
+void CheckTimeoutBeforeUnlock(ufifo_t *fifo, std::future<ssize_t> &waiter)
+{
+    const auto completion = waiter.wait_for(TEST_PROCESS_TIMEOUT);
+    EXPECT_EQ(0, pthread_mutex_unlock(&fifo->ctrl->data_mutex));
+    EXPECT_EQ(std::future_status::ready, completion);
+    EXPECT_EQ(-ETIMEDOUT, waiter.get());
 }
 
 enum class SharedCapacityChange { CloseReader, ResetAll };
@@ -80,7 +92,7 @@ void CheckSharedCapacityWakesWriter(SharedCapacityChange change)
     ufifo_t *reader = nullptr;
     ASSERT_EQ(0, ufifo_open(name.c_str(), &attach, &reader));
 
-    // BOTH-role writers must advance their own cursor; the reader holds capacity.
+    // Duplex writers must advance their own cursor; the reader holds capacity.
     char data[kCapacity / 2] = {};
     for (size_t offset = 0; offset < kCapacity; offset += sizeof(data)) {
         ASSERT_EQ(sizeof(data), ufifo_put(writer, data, sizeof(data)));
@@ -316,120 +328,97 @@ TEST_F(EdgeCaseTest, ResetWakesBlockedWriter)
 
 TEST_F(EdgeCaseTest, DeadReaderReapWakesBlockedWriter)
 {
-    std::string name = GenerateName("wr_wakeup");
-    ufifo_init_t init = {};
-    init.opt = UFIFO_OPT_ALLOC;
-    init.alloc.size = 64;
-    init.alloc.max_users = 2;
-    init.alloc.data_mode = UFIFO_DATA_SHARED;
-    init.alloc.lock = UFIFO_LOCK_PROCESS;
-    init.alloc.force = 1;
-
+    constexpr long kWriterTimeoutMs = 3000;
+    const auto name = GenerateName("wr_wakeup");
+    ufifo_init_t init = MakeCoreOptions(UFIFO_LOCK_PROCESS, UFIFO_DATA_SHARED);
+    init.role = UFIFO_ROLE_PRODUCER;
+    init.alloc.max_users = 1;
     ufifo_t *writer = nullptr;
     ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &writer));
+    std::unique_ptr<ufifo_t, decltype(&ufifo_destroy)> owner(writer, ufifo_destroy);
 
-    /* Fork a child that attaches as a reader then exits without closing */
-    pid_t pid = fork();
+    TestPipe ready;
+    ASSERT_EQ(0, TestPipe::Create(&ready));
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
     if (pid == 0) {
+        ready.CloseRead();
         ufifo_init_t attach = {};
         attach.opt = UFIFO_OPT_ATTACH;
+        attach.role = UFIFO_ROLE_CONSUMER;
         ufifo_t *reader = nullptr;
-        if (ufifo_open(name.c_str(), &attach, &reader) != 0)
+        if (ufifo_open(name.c_str(), &attach, &reader) != 0 || ready.WriteByte('R') != 0)
             _exit(1);
-        /* Exit without ufifo_close — simulates crash */
-        _exit(0);
+        // Abandon the only reader slot once the real writer has armed TX.
+        _exit(WaitForWaitWordArm(__ufifo_tx_wait_word(reader), TEST_PROCESS_TIMEOUT) ? 0 : 2);
     }
-    ASSERT_GT(pid, 0);
     ChildProcess child(pid);
+    ready.CloseWrite();
+    char signal = 0;
+    ASSERT_EQ(0, ready.ReadByteUntil(TestDeadline(TEST_PROCESS_TIMEOUT), &signal));
+    ASSERT_EQ('R', signal);
+
+    std::vector<char> fill(init.alloc.size);
+    ASSERT_EQ(fill.size(), ufifo_put(writer, fill.data(), fill.size()));
+    const auto *tx = __ufifo_tx_wait_word(writer);
+    ASSERT_EQ(0U, ufifo_atomic_load_acquire(tx));
+    ASSERT_EQ(0U, __ufifo_tx_available_fast(writer));
+
+    ssize_t result = -EINPROGRESS;
+    std::thread blocked_writer([&] {
+        char pending = 'w';
+        result = ufifo_put_timeout(writer, &pending, 1, kWriterTimeoutMs);
+    });
     int status = 0;
-    TestDeadline child_deadline(TEST_PROCESS_TIMEOUT);
-    ASSERT_EQ(0, child.WaitUntil(child_deadline, &status));
-    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    const int exit_result = child.WaitUntil(TestDeadline(TEST_PROCESS_TIMEOUT), &status);
+    EXPECT_EQ(0, exit_result);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    EXPECT_TRUE(ufifo_atomic_load_acquire(&writer->ctrl->users[0].active));
+    EXPECT_EQ(UFIFO_WAIT_ARMED, ufifo_atomic_load_acquire(tx));
 
-    /* Dead reader's out pointer is stuck at 0. Fill the buffer so the writer blocks. */
-    char data[32];
-    memset(data, 0xCC, sizeof(data));
-    while (ufifo_put(writer, data, sizeof(data)) > 0) {
-        ufifo_skip(writer);
-    }
-
-    /*
-     * Writer uses put_timeout. The put slow-path will reap the dead reader
-     * and call __ufifo_notify_writers. With the fix, the writer should succeed
-     * because after reaping, min_out advances and frees capacity.
-     */
-    char buf[1] = { 0x44 };
-    ssize_t ret = ufifo_put_timeout(writer, buf, 1, 3000);
-    EXPECT_GT(ret, 0) << "Writer should succeed after dead reader is reaped";
-
-    ufifo_destroy(writer);
+    // Process exit alone does not notify TX. Another write under pressure reaps the slot.
+    char trigger = 't';
+    const ssize_t triggered = ufifo_put(writer, &trigger, 1);
+    blocked_writer.join();
+    EXPECT_EQ(1, triggered);
+    EXPECT_EQ(1, result);
+    EXPECT_FALSE(ufifo_atomic_load_acquire(&writer->ctrl->users[0].active));
+    EXPECT_EQ(0U, writer->ctrl->num_users);
+    EXPECT_EQ(UFIFO_WAIT_ARMED + 1U, ufifo_atomic_load_acquire(tx));
+    EXPECT_EQ(fill.size() + 2, ufifo_atomic_load_acquire(writer->kfifo.in));
 }
 
 TEST(UfifoCoreRegressionTest, TimeoutIncludesInitialDataLockWait)
 {
-    const std::string name = GenerateName("timeout_initial_lock");
-    ufifo_init_t init = MakeCoreOptions(UFIFO_LOCK_PROCESS, UFIFO_DATA_SOLE);
-    ufifo_t *fifo = nullptr;
-    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &fifo));
+    ufifo_t *fifo = OpenWaitTestFifo("timeout_initial_lock", 64, UFIFO_LOCK_PROCESS);
+    ASSERT_NE(nullptr, fifo);
+    char input = 'x';
+    ASSERT_EQ(1, ufifo_put(fifo, &input, 1));
     ASSERT_EQ(0, pthread_mutex_lock(&fifo->ctrl->data_mutex));
-
-    std::atomic<bool> started{ false };
-    ssize_t result = 0;
-    double elapsed_ms = 0;
-    std::thread waiter([&]() {
-        char output = 0;
-        const auto start = std::chrono::steady_clock::now();
-        started.store(true);
-        result = ufifo_get_timeout(fifo, &output, sizeof(output), 10);
-        elapsed_ms = ElapsedMilliseconds(start, std::chrono::steady_clock::now());
-    });
-    TestDeadline start_deadline(TEST_PROCESS_TIMEOUT);
-    while (!started.load() && !start_deadline.Expired())
-        std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    const int unlock_result = pthread_mutex_unlock(&fifo->ctrl->data_mutex);
-    waiter.join();
-    EXPECT_TRUE(started.load());
-    EXPECT_EQ(0, unlock_result);
-
-    EXPECT_EQ(-ETIMEDOUT, result);
-    EXPECT_LT(elapsed_ms, 100.0);
+    constexpr std::chrono::milliseconds kInitialLockTimeout{100};
+    auto waiter = StartTimedRead(fifo, kInitialLockTimeout);
+    CheckTimeoutBeforeUnlock(fifo, waiter);
+    EXPECT_EQ(1, ufifo_len(fifo));
     EXPECT_EQ(0, ufifo_destroy(fifo));
 }
 
 TEST(UfifoCoreRegressionTest, TimeoutIncludesDataLockReacquire)
 {
-    const std::string name = GenerateName("timeout_relock");
-    ufifo_init_t init = MakeCoreOptions(UFIFO_LOCK_PROCESS, UFIFO_DATA_SOLE);
-    ufifo_t *fifo = nullptr;
-    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &fifo));
-
-    ssize_t result = 0;
-    double elapsed_ms = 0;
-    std::thread waiter([&]() {
-        char output = 0;
-        const auto start = std::chrono::steady_clock::now();
-        result = ufifo_get_timeout(fifo, &output, sizeof(output), 40);
-        elapsed_ms = ElapsedMilliseconds(start, std::chrono::steady_clock::now());
-    });
-    ufifo_atomic_uint32_t *wait_word = __ufifo_rx_wait_word(fifo);
-    const bool armed = WaitForWaitWordArm(wait_word);
-    int lock_result = EINVAL;
-    int unlock_result = EINVAL;
-    if (armed) {
-        lock_result = pthread_mutex_lock(&fifo->ctrl->data_mutex);
-        if (lock_result == 0) {
-            __ufifo_wait_notify(wait_word);
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            unlock_result = pthread_mutex_unlock(&fifo->ctrl->data_mutex);
-        }
+    ufifo_t *fifo = OpenWaitTestFifo("timeout_relock", 64, UFIFO_LOCK_PROCESS);
+    ASSERT_NE(nullptr, fifo);
+    constexpr std::chrono::seconds kArmTimeout{1};
+    auto waiter = StartTimedRead(fifo, 2 * kArmTimeout);
+    auto *rx = __ufifo_rx_wait_word(fifo);
+    const bool armed = WaitForWaitWordArm(rx, kArmTimeout);
+    const int lock_result = armed ? pthread_mutex_lock(&fifo->ctrl->data_mutex) : EINVAL;
+    if (lock_result == 0) {
+        EXPECT_EQ(std::future_status::timeout, waiter.wait_for(std::chrono::milliseconds::zero()));
+        __ufifo_wait_notify(rx);
+        CheckTimeoutBeforeUnlock(fifo, waiter);
+    } else {
+        waiter.wait();
     }
-    waiter.join();
-
-    ASSERT_TRUE(armed);
-    ASSERT_EQ(0, lock_result);
-    ASSERT_EQ(0, unlock_result);
-    EXPECT_EQ(-ETIMEDOUT, result);
-    EXPECT_LT(elapsed_ms, 100.0);
+    EXPECT_TRUE(armed);
+    EXPECT_EQ(0, lock_result);
     EXPECT_EQ(0, ufifo_destroy(fifo));
 }

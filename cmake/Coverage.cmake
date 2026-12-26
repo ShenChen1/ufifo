@@ -12,12 +12,9 @@ if(COVERAGE)
 
     add_custom_target(coverage
         COMMAND ${LCOV_PATH} --zerocounters --directory .
-        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure --timeout 60
-            -E "^(bytestream|nolock|pressure|record|record-tag|record-tag-cb)$"
-        COMMAND ${LCOV_PATH} --capture --directory . --output-file coverage_raw.info
-            --ignore-errors mismatch,inconsistent,negative,empty
-        COMMAND ${LCOV_PATH} --extract coverage_raw.info
-            "*/src/*" "*/inc/*"
+        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure --timeout 60 -LE "^example$"
+        COMMAND ${LCOV_PATH} --capture --directory .
+            --include "${PROJECT_SOURCE_DIR}/src/*" --include "${PROJECT_SOURCE_DIR}/inc/*"
             --output-file coverage.info
             --ignore-errors mismatch,inconsistent,negative,empty
         COMMAND ${GENHTML_PATH} coverage.info --output-directory coverage_report

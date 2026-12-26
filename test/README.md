@@ -1,63 +1,56 @@
-# 测试组织
+# 测试入口
 
-目录按职责分类，而非运行级别。真实实现测试链接到 `ufifo_test`；等待协议的边界替身测试单独链接到
-`ufifo_wait_protocol_test`，避免 `--wrap` 替换影响真实集成测试。两者均由 CTest 自动发现。
-
-| 目录 | 职责 |
-| --- | --- |
-| `contract/` | 公共 API、errno、角色权限和共享内存布局契约 |
-| `data/` | 记录、标签和共享读游标的数据语义 |
-| `wait/` | 等待字、谓词、容量发布策略、真实等待集成与隔离的协议测试 |
-| `concurrency/` | SPSC/SPMC/MPSC/MPMC 拓扑与无锁丢唤醒压力测试 |
-| `lifecycle/` | 句柄与对象生命周期、死用户回收、崩溃及锁恢复 |
-| `support/` | 公共适配器、配置矩阵、有界同步工具及其自测 |
-| `cmake/` | 构建选项的脚本测试，独立注册到 CTest |
-| `benchmark/` | 基准工具及命令行自测；性能测量不计入 CTest 正确性结果 |
-
-## 整理决策（ADR）
-
-- 背景：等待分层与回归增加后，同类测试散落在多个小文件中，公共同步编排出现重复。
-- 问题：按“新增回归”命名文件难以定位职责，睡眠猜测线程状态会掩盖同步覆盖不足。
-- 目标：按机制合并测试文件，复用明确且有截止时间的 ARMED 等待，保留独立失败报告。
-- 非目标：不修改生产代码，不删减锁、数据格式、模式组合，也不把真实 futex 测试替换为协议替身。
-- 约束：保留已有测试名称；单文件不超过 500 行；线程先 join 再做致命断言，进程必须有界回收。
-
-比较“仅移动文件”和“按职责合并并复用编排”：前者风险小但不能减少重复，后者需要逐项核对覆盖。
-这里选择后者。兼容假设是现有 GoogleTest 名称仍供过滤器使用，所以文件移动不重命名测试套件。
-
-新增回归应优先放入对应机制文件，不再为每个缺陷创建一个 `*_regression_test.cpp`。
-只有配置改变、而预期语义相同的用例才参数化；不同契约继续分别断言。
-主测试每项 CTest 的兜底超时为 45 秒（拓扑内部截止时间为 30 秒），协议替身测试为 5 秒。
-
-## 构建与运行
-
-构建全部目标后运行完整套件（包含协议测试、构建选项测试和示例）：
+在仓库根目录执行。改库后先跑日常回归，改动涉及并发时再跑压力组。吞吐测量单独执行。
 
 ```sh
-cmake -S . -B build
-cmake --build build -- -j2
-ctest --test-dir build --output-on-failure
+cmake -S . -B build/tests -DCMAKE_BUILD_TYPE=Release
+cmake --build build/tests -j4
+ctest --test-dir build/tests -L quick --output-on-failure --no-tests=error
 ```
 
-按名称筛选等待测试（文件归并保留了部分历史套件名），或者只运行协议测试：
+## 选择要验证的行为
+
+| 目的 | CTest 过滤参数 | 内容 |
+| --- | --- | --- |
+| 日常回归 | `-L quick` | 常规功能、真实等待、故障恢复、协议替身，以及小规模拓扑和边界 |
+| 并发压力 | `-L stress` | 大规模并发顺序和完整性、无锁唤醒与等待竞态 |
+| 全部库行为 | `-L functional` | 上面两组的并集 |
+| API 和布局 | `-L contract` | 参数、errno、角色、原子与布局兼容 |
+| 数据语义 | `-L data` | 单句柄、字节流、记录、标签、短拷贝、共享游标、回绕 |
+| 等待 | `-L wait` | 谓词、等待字、容量发布、真实 futex 集成、等待协议替身 |
+| 并发拓扑 | `-L concurrency` | SPSC、SPMC、MPSC、MPMC 和丢唤醒压力 |
+| 生命周期 | `-L lifecycle` | 登记、代际、fork、死亡回收、互斥锁恢复与锁替身 |
+| 只看链接替身 | `-L protocol` | 隔离的等待协议、读者登记和数据锁测试，检查交错、超时和错误路径 |
+| 跨进程短测 | `-L process` | 广播、损坏检测和停滞回收，长稳命令见 [P3](../docs/stability/p3.md) |
+| 测试工具自检 | `-L tools` | 同步工具、CMake、微基准统计的离线自测 |
+| 示例 | `-L example` | 六个可执行示例，两项同名共享内存示例用资源锁串行执行 |
+
+标签可组合。下列命令依次列出等待协议替身，运行真实实现的等待用例，运行所有功能、工具和示例。
 
 ```sh
-./build/bin/ufifo_test --gtest_filter='*Wait*:*Predicate*:*Timeout*:*WakesBlockedWriter'
-ctest --test-dir build -R UfifoWaitProtocolTest --output-on-failure
+ctest --test-dir build/tests -N -L wait -L protocol
+ctest --test-dir build/tests -L wait -LE protocol --output-on-failure --no-tests=error
+ctest --test-dir build/tests --output-on-failure --no-tests=error
 ```
 
-## 性能基准
+`--no-tests=error` 防止拼错标签得到空结果。旧 CTest 若不支持该选项，先以 `-N` 核对清单再运行。
+只构建 `ufifo_test` 会同时构建三个隔离的替身程序和跨进程测试程序，足够运行 `-L functional`。直接执行 `bin/ufifo_test` 只运行主程序里的用例。全量回归需先构建全部默认目标。
 
-构建并运行基准，默认重复五次：
+## 用例归属
+
+- 测试放在对应职责目录。公共适配器、有效参数、截止时间和进程回收工具见 [support](support/)。单句柄回绕测试沿用历史名 `SingletonTest.LargeDataThroughput`，它只检查内容。
+- 新建 GoogleTest 文件需加入 [GTest.cmake](../cmake/GTest.cmake)。在[标签表](cmake/labels.cmake)登记新夹具，复用已有跨领域夹具时按方法登记。未分类的普通套件会在 CTest 发现时报告错误。三套 `--wrap` 程序只在各自进程替换边界函数。
+- 只参数化预期语义相同的配置。在生成时排除不支持的组合，保留负向契约检查。线程先回收再做致命断言，进程用有截止时间的握手。主测试每项兜底 45 秒，等待和数据锁替身 5 秒，登记替身 10 秒，跨进程短测 30 秒。覆盖率运行除示例外的注册项。
+
+## 构建环境
+
+离线配置可加 `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/path/to/googletest`。ASan/UBSan、TSan 和覆盖率各用独立构建目录。示例使用 ASan 与 UBSan。
 
 ```sh
-cmake --build build --target ufifo_bench -- -j2
-./build/bin/ufifo_bench 1 --repetitions=5
+cmake -S . -B build/asan -DSANITIZER=asan,ubsan
+cmake --build build/asan -j4
+ctest --test-dir build/asan --output-on-failure
 ```
 
-The harness uses `steady_clock`, pins every measured thread before opening a start gate, alternates suite order, and
-reports the median. `Spread` is `(maximum - minimum) / median`; a large value marks a noisy result rather than a
-precise regression. Use an odd repetition count. `--no-pin` is available only for environments that reject CPU
-affinity, and `--json` emits the format consumed by CI. `SharedSPSC` counts all three API operations performed per
-item: one put plus the producer and consumer gets. CI produces all results but applies its regression gate only to the
-lower-noise single-threaded `PingPong` and `Burst` families.
+若 ptrace 环境无法使用 LeakSanitizer，构建自动发现和执行测试时都需设置 `ASAN_OPTIONS=detect_leaks=0`，并记录未做泄漏检测。
+GCC TSan 对原子栅栏建模有限，也无法证明跨进程同步正确。交叉构建、模拟执行和目标机原生运行应分别报告。

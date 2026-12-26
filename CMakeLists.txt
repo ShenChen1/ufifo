@@ -6,6 +6,10 @@ set(UFIFO_ABI_VERSION ${PROJECT_VERSION_MAJOR})
 # Options
 set(SANITIZER "" CACHE STRING "Sanitizer to enable: asan, tsan, ubsan (comma-separated, e.g. asan,ubsan)")
 option(COVERAGE "Enable code coverage with gcov/lcov" OFF)
+option(BUILD_TESTING "Build functional tests and register CTest cases" ON)
+if(COVERAGE AND NOT BUILD_TESTING)
+    message(FATAL_ERROR "COVERAGE requires BUILD_TESTING=ON")
+endif()
 
 # Compiler settings
 set(CMAKE_C_STANDARD 11)
@@ -119,16 +123,22 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ufifo.pc
 ufifo_target_separate_dbginfo(ufifo_shared ${CMAKE_INSTALL_LIBDIR} release dbgsym)
 ufifo_target_separate_dbginfo(ufifo_static ${CMAKE_INSTALL_LIBDIR} release dbgsym)
 
-# Test target
-enable_testing()
-add_test(NAME UfifoCMakeTest.SanitizerOptions
-    COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/cmake/sanitizer_options_test.cmake
-)
-foreach(example ${EXAMPLES})
-    add_test(NAME ${example} COMMAND ${example})
-endforeach()
+include(Benchmarks)
 
-include(GTest)
+if(BUILD_TESTING)
+    enable_testing()
+    include(GTest)
+    add_test(NAME UfifoCMakeTest.SanitizerOptions
+        COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/cmake/sanitizer_options_test.cmake)
+    add_test(NAME UfifoCMakeTest.Labels
+        COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/cmake/test_labels_test.cmake)
+    set_tests_properties(UfifoCMakeTest.SanitizerOptions UfifoCMakeTest.Labels PROPERTIES LABELS tools TIMEOUT 10)
+    foreach(example ${EXAMPLES})
+        add_test(NAME ${example} COMMAND ${example})
+    endforeach()
+    set_tests_properties(${EXAMPLES} PROPERTIES LABELS example TIMEOUT 60)
+    set_tests_properties(record-tag record-tag-cb PROPERTIES RESOURCE_LOCK record_tag_shm)
+endif()
 
 # Setup CPack for generating deb, rpm, tar files
 set(CPACK_PACKAGE_NAME "ufifo")

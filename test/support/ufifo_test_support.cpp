@@ -43,6 +43,11 @@ const size_t ALL_COMBINATIONS_COUNT = sizeof(ALL_COMBINATIONS) / sizeof(ALL_COMB
 
 std::string PrintParam(const testing::TestParamInfo<TestParam> &info)
 {
+    return testing::PrintToString(info.param);
+}
+
+void PrintTo(const TestParam &param, std::ostream *out)
+{
     static const std::map<DataFormat, std::string> format_map = { { DataFormat::BYTESTREAM, "Byte" },
                                                                   { DataFormat::RECORD, "Record" },
                                                                   { DataFormat::TAG, "Tag" } };
@@ -52,8 +57,8 @@ std::string PrintParam(const testing::TestParamInfo<TestParam> &info)
                                                                   { UFIFO_LOCK_THREAD, "ThreadLock" },
                                                                   { UFIFO_LOCK_PROCESS, "ProcessLock" } };
 
-    const std::string format = format_map.count(info.param.format) ? format_map.at(info.param.format) : "Unknown";
-    const std::string mode = mode_map.count(info.param.mode) ? mode_map.at(info.param.mode) : "Unknown";
-    const std::string lock = lock_map.count(info.param.lock) ? lock_map.at(info.param.lock) : "Unknown";
-    return format + "_" + mode + "_" + lock;
+    const std::string format = format_map.count(param.format) ? format_map.at(param.format) : "Unknown";
+    const std::string mode = mode_map.count(param.mode) ? mode_map.at(param.mode) : "Unknown";
+    const std::string lock = lock_map.count(param.lock) ? lock_map.at(param.lock) : "Unknown";
+    *out << format << "_" << mode << "_" << lock;
 }
