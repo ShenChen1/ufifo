@@ -1,4 +1,7 @@
-target_sources(ufifo_test PRIVATE test/wait/ufifo_progress_test.cpp)
+target_sources(ufifo_test PRIVATE
+    test/wait/ufifo_progress_test.cpp
+    test/lifecycle/ufifo_peer_exit_test.cpp
+)
 
 add_executable(ufifo_registration_test test/lifecycle/ufifo_registration_test.c)
 target_link_libraries(ufifo_registration_test PRIVATE ufifo_static ${RT_LIBRARY} ${PTHREAD_LIBRARY})
