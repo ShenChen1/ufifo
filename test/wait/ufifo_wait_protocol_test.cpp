@@ -32,6 +32,7 @@ struct WaitScript {
     size_t wait_calls = 0;
     std::vector<Event> events;
     std::vector<uint32_t> expected_epochs;
+    std::function<void()> before_arm;
     std::function<void()> after_arm;
     std::function<void()> after_unlock;
     std::function<int()> wait_result;
@@ -55,9 +56,11 @@ class UfifoWaitProtocolTest : public ::testing::TestWithParam<Configuration> {
     {
         ctrl_ = new (control_storage_.data()) ufifo_ctrl_t{};
         new (&ctrl_->users[0]) ufifo_sub_ctrl_t{};
+        new (&ctrl_->users[1]) ufifo_sub_ctrl_t{};
         ctrl_->max_users = 1;
         ctrl_->users[0].active = true;
         handle_.ctrl = ctrl_;
+        handle_.shm_fd = -1;
         ASSERT_EQ(0, __ufifo_process_identity_init());
         handle_.magic = UFIFO_MAGIC;
         handle_.owner_pid = __ufifo_process_pid();
@@ -81,6 +84,7 @@ class UfifoWaitProtocolTest : public ::testing::TestWithParam<Configuration> {
     void TearDown() override
     {
         current_script = nullptr;
+        ctrl_->users[1].~ufifo_sub_ctrl_t();
         ctrl_->users[0].~ufifo_sub_ctrl_t();
         ctrl_->~ufifo_ctrl_t();
     }
@@ -146,7 +150,8 @@ class UfifoWaitProtocolTest : public ::testing::TestWithParam<Configuration> {
         EXPECT_EQ((std::vector<uint32_t>{ 41U }), script_.expected_epochs);
     }
 
-    alignas(ufifo_ctrl_t) std::array<unsigned char, sizeof(ufifo_ctrl_t) + sizeof(ufifo_sub_ctrl_t)> control_storage_{};
+    static constexpr size_t kControlSize = sizeof(ufifo_ctrl_t) + 2 * sizeof(ufifo_sub_ctrl_t);
+    alignas(ufifo_ctrl_t) std::array<unsigned char, kControlSize> control_storage_{};
     ufifo_ctrl_t *ctrl_ = nullptr;
     ufifo_t handle_ = {};
     timespec deadline_ = { 123, 456 };
@@ -314,6 +319,79 @@ TEST_P(UfifoWaitProtocolTest, OperationUnlocksReacquiredLockAfterInterruption)
         script_.events);
 }
 
+class UfifoSharedWriterTest : public UfifoWaitProtocolTest {
+  protected:
+    void SetUp() override
+    {
+        ASSERT_NO_FATAL_FAILURE(UfifoWaitProtocolTest::SetUp());
+        handle_.role_type = UFIFO_ROLE_PRODUCER;
+        handle_.user_id = SIZE_MAX;
+        handle_.kfifo.out = &ctrl_->cached_min_out;
+        ctrl_->max_users = 2;
+        ctrl_->users[1].active = true;
+        reader_ = handle_;
+        reader_.role_type = UFIFO_ROLE_CONSUMER;
+        reader_.user_id = 1;
+        reader_.kfifo.out = &ctrl_->users[1].out;
+        ufifo_atomic_store_release(reader_.kfifo.out, kRequestedSpace - 1);
+    }
+
+    void AdvanceSecondReader()
+    {
+        const size_t previous = ufifo_atomic_load_relaxed(reader_.kfifo.out);
+        ufifo_atomic_store_release(reader_.kfifo.out, kRequestedSpace);
+        __ufifo_notify_after_consume(&reader_, previous);
+    }
+
+    ufifo_t reader_ = {};
+};
+
+TEST_P(UfifoSharedWriterTest, ProgressBeforeArmCanExceedThePublishedMinimum)
+{
+    script_.before_arm = [&] {
+        ufifo_atomic_store_release(&ctrl_->users[0].out, kRequestedSpace);
+        // The first reader scanned the second slot, but has not published its snapshot yet.
+        const size_t snapshot = ufifo_atomic_load_acquire(reader_.kfifo.out);
+        AdvanceSecondReader();
+        size_t cached = 0;
+        if (ufifo_atomic_compare_exchange_acq_rel(&ctrl_->cached_min_out, &cached, snapshot))
+            __ufifo_notify_writers(&handle_);
+    };
+    EXPECT_EQ(0, Run());
+    ExpectReady();
+    EXPECT_EQ((std::vector<Event>{ Event::Arm }), script_.events);
+    EXPECT_EQ(kRequestedSpace, ufifo_atomic_load_acquire(&ctrl_->cached_min_out));
+}
+
+TEST_P(UfifoSharedWriterTest, PartialProgressInvalidatesTheFirstEpoch)
+{
+    const int error = script_.deadline ? ETIMEDOUT : EINTR;
+    script_.before_arm = [&] { ufifo_atomic_store_release(&ctrl_->users[0].out, kRequestedSpace); };
+    script_.wait_result = [error] { return -error; };
+    EXPECT_EQ(-error, Run());
+    ExpectError(error, true);
+    EXPECT_EQ(kRequestedSpace - 1, ufifo_atomic_load_acquire(&ctrl_->cached_min_out));
+    EXPECT_EQ((std::vector<uint32_t>{ 43U }), script_.expected_epochs);
+}
+
+TEST_P(UfifoSharedWriterTest, ArmedReaderProgressDoesNotRequireAnExactCacheHit)
+{
+    script_.after_unlock = [&] {
+        ufifo_atomic_store_release(&ctrl_->users[0].out, kRequestedSpace);
+        AdvanceSecondReader();
+    };
+    script_.wait_result = [&] {
+        return ufifo_atomic_load_acquire(script_.word) == script_.armed_epoch ? -EINTR : 0;
+    };
+    EXPECT_EQ(0, Run());
+    ExpectReady();
+    ExpectOneWait();
+}
+
+INSTANTIATE_TEST_SUITE_P(SharedTx, UfifoSharedWriterTest,
+                         ::testing::Combine(::testing::Values(Direction::SharedTx),
+                                            ::testing::Values(UFIFO_WAIT_BLOCK, UFIFO_WAIT_TIMED)));
+
 INSTANTIATE_TEST_SUITE_P(DirectionsAndWaitTypes,
                          UfifoWaitProtocolTest,
                          ::testing::Combine(::testing::Values(Direction::Rx, Direction::SoleTx, Direction::SharedTx),
@@ -334,6 +412,8 @@ extern "C" uint32_t __wrap___ufifo_wait_arm(ufifo_atomic_uint32_t *word)
     EXPECT_TRUE(script.lock_held);
     EXPECT_EQ(script.word, word);
     script.events.push_back(Event::Arm);
+    if (script.before_arm && script.armed_epoch == 0)
+        script.before_arm();
     script.armed_epoch = __real___ufifo_wait_arm(word);
     if (script.after_arm)
         script.after_arm();

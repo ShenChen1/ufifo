@@ -22,6 +22,8 @@ static size_t __ufifo_min_out(ufifo_t *handle)
 
 bool __ufifo_update_cached_min_out(ufifo_t *handle)
 {
+    /* Order a slot change or TX arm before observing the other readers. */
+    ufifo_atomic_thread_fence_seq_cst();
     size_t min_out = __ufifo_min_out(handle);
     size_t cached = ufifo_atomic_load_acquire(&handle->ctrl->cached_min_out);
 

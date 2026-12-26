@@ -172,15 +172,32 @@ static inline void __ufifo_notify_readers(ufifo_t *handle)
     __ufifo_wait_notify(__ufifo_rx_wait_word(handle));
 }
 
+static inline bool __ufifo_refresh_shared_capacity(ufifo_t *handle)
+{
+    if (!__ufifo_update_cached_min_out(handle))
+        return false;
+    __ufifo_notify_writers(handle);
+    return true;
+}
+
+static inline bool __ufifo_should_scan_after_consume(ufifo_t *handle, size_t old_out)
+{
+    if (old_out == ufifo_atomic_load_acquire(&handle->ctrl->cached_min_out)) {
+        return true;
+    }
+
+    /* A stale minimum cannot rule out progress. Pair out publication with the post-arm scan. */
+    ufifo_atomic_thread_fence_seq_cst();
+    return (ufifo_atomic_load_seq_cst(__ufifo_tx_wait_word(handle)) & UFIFO_WAIT_ARMED) != 0;
+}
+
 /* Caller has release-published out; SHARED capacity changes only when its minimum advances. */
 static inline void __ufifo_notify_after_consume(ufifo_t *handle, size_t old_out)
 {
-    if (!__ufifo_is_shared(handle)) {
+    if (!__ufifo_is_shared(handle))
         __ufifo_notify_writers(handle);
-    } else if (old_out == ufifo_atomic_load_acquire(&handle->ctrl->cached_min_out)
-               && __ufifo_update_cached_min_out(handle)) {
-        __ufifo_notify_writers(handle);
-    }
+    else if (__ufifo_should_scan_after_consume(handle, old_out))
+        __ufifo_refresh_shared_capacity(handle);
 }
 
 #endif /* UFIFO_INTERNAL_H */

@@ -74,7 +74,9 @@ int __ufifo_wait_for_space(
 
         ufifo_atomic_uint32_t *wait_word = __ufifo_tx_wait_word(handle);
         const uint32_t expected = __ufifo_wait_arm(wait_word);
-        if (__ufifo_tx_available_after_arm(handle) >= size)
+        /* A partial advance also invalidates expected. Re-arm before sleeping. */
+        const bool advanced = __ufifo_is_shared(handle) && __ufifo_refresh_shared_capacity(handle);
+        if (__ufifo_tx_available_after_arm(handle) >= size || advanced)
             continue;
         ret = __ufifo_wait_on_word(handle, wait_word, expected, deadline, result);
         if (ret)
