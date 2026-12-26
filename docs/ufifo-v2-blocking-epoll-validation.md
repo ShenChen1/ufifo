@@ -1,6 +1,9 @@
 # ufifo v2 Blocking 与 Epoll 实施和验证计划
 
-本文是 [ufifo v2 Blocking 与 Epoll 重构设计](ufifo-v2-blocking-epoll-design.md)的配套执行计划。
+状态：历史实施计划与实验档案；epoll/io_uring adapter 未实现。
+本文配套[历史提案](ufifo-v2-blocking-epoll-design.md)。当前行为及本轮证据见[文档索引](README.md)。
+第 1/2/4 节为目标，不表示已完成；第 3 节为旧基准与旧原子表示下的实验，未经本轮复验。
+旧 SharedSPSC 为三次 API/条，当前为两次；表中“HEAD/master/当前”均指实验当时基线。
 
 ## 1. 实施顺序
 
@@ -33,7 +36,7 @@
 - active attach 时 destroy/force 返回 `-EBUSY`，原 handle 保持可用；
 - 最后一个其他 handle close 或崩溃后 destroy/force 成功；
 - attach 与 force 并发只得到单一完整代，不混合 inode；
-- attach 对非法 ABI 4 布局返回 `-EPROTO`；force 在取得 exclusive lifetime lock 后直接替换对象。
+- attach 对不兼容的共享布局返回 `-EPROTO`。force 在取得 exclusive lifetime lock 后直接替换对象。
 - fork child 使用继承 core handle 返回 `-ECHILD`，不影响 parent lifetime/user slot。
 - robust data mutex owner death 后，下一个 locker 清空不确定数据并返回 `-EOWNERDEAD`，后续操作恢复正常。
 
@@ -71,7 +74,7 @@
 
 ## 3. 性能验收
 
-- 无 waiter 的 nonblocking put/get 不得出现 syscall。
+- 当时目标：无 waiter 的通知不调用 syscall；当前 SHARED 维护与锁竞争仍可能 syscall，不作整个 put/get 无 syscall 保证。
 - 无 waiter 热路径相对当前基线的吞吐回退目标不超过 3%；超过则停止合并并分析 cache line/atomic 成本。
 - burst 中一个 adapter wait 在 drain 前最多产生一个 futex completion。
 - 不用 UDS/eventfd 结果推断 futex/io_uring 性能；必须分别测量。
@@ -188,6 +191,6 @@ put/get 在 publish 后仍进入通知检查，因此 Burst 仍承担 fence 成�
 | DEL/CQE 竞态导致 UAF | sync cancel、generation token、无裸指针 user_data、强引用 |
 | ready queue 有事件但 ring fd 不 readable | 单个 NOP sentinel 保持唤醒 |
 | SOLE 多消费者惊群 | 先保证正确；以 benchmark 决定是否增加 wake chaining，不能牺牲语义 |
-| 32 位 epoch ABA | 明确运行边界；arm-to-wait 窗口不可能完成 `2^31` 次有效 notify |
+| 32 位 epoch ABA | 明确运行边界；不声称排除跨完整 epoch 周期的 ABA；若需更强保证则另行设计 |
 | io_uring 被系统策略禁用 | create 明确失败；不 fallback、不影响纯 core API |
-| 旧共享布局混用 | attach 通过 layout ABI 4 拒绝；force 明确替换名字对应对象 |
+| 旧共享布局混用 | attach 核对共享布局 ABI，force 明确替换名字对应对象 |

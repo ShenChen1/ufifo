@@ -56,7 +56,7 @@ typedef struct {
 
 /** @brief FIFO open mode. */
 typedef enum {
-    UFIFO_OPT_ALLOC,  /**< Create new shared-memory FIFO (owner). */
+    UFIFO_OPT_ALLOC,  /**< Create, or attach if already present and force is zero. */
     UFIFO_OPT_ATTACH, /**< Attach to an existing FIFO (client). */
     UFIFO_OPT_MAX,
 } ufifo_opt_e;
@@ -64,23 +64,23 @@ typedef enum {
 /** @brief Mutual-exclusion strategy. */
 typedef enum {
     UFIFO_LOCK_NONE,    /**< No locking. */
-    UFIFO_LOCK_THREAD,  /**< Intra-process pthread mutex. */
+    UFIFO_LOCK_THREAD,  /**< Process-shared, non-robust pthread mutex. */
     UFIFO_LOCK_PROCESS, /**< Inter-process robust shared mutex. */
     UFIFO_LOCK_MAX,
 } ufifo_lock_e;
 
 /** @brief Handle operating role. */
 typedef enum {
-    UFIFO_ROLE_DUPLEX = 0,   /**< Default: read & write (registers receive slot, backwards-compatible). */
+    UFIFO_ROLE_DUPLEX = 0,   /**< Default for zero-initialized role: read & write, registers receive slot. */
     UFIFO_ROLE_PRODUCER = 1, /**< Producer: write-only, does NOT register receive slot (safe for SPMC broadcast). */
-    UFIFO_ROLE_CONSUMER = 2, /**< Consumer: read-only, registers receive slot, rejects writes. */
+    UFIFO_ROLE_CONSUMER = 2, /**< Consumer: registers receive slot, rejects put; management APIs remain allowed. */
     UFIFO_ROLE_MAX,
 } ufifo_role_e;
 
 /** @brief Consumer data distribution mode. */
 typedef enum {
     UFIFO_DATA_SOLE,   /**< Consumers compete for data (only one gets each item). */
-    UFIFO_DATA_SHARED, /**< Broadcast — every consumer receives all data. */
+    UFIFO_DATA_SHARED, /**< Broadcast — each consumer starts at the write position when it registers. */
     UFIFO_DATA_MAX,
 } ufifo_data_mode_e;
 
@@ -90,7 +90,7 @@ typedef struct {
     int32_t force;               /**< 1 = recreate if no active handles; 0 = reuse. */
     ufifo_lock_e lock;           /**< Locking strategy. */
     ufifo_data_mode_e data_mode; /**< Data distribution mode. */
-    size_t max_users;            /**< Max concurrent consumers; determines shared user-slot capacity. */
+    size_t max_users;            /**< Max registered consumer/duplex handles, in either data mode. */
     uint32_t reserved[11];       /**< Reserved for ABI compatibility. */
 } ufifo_alloc_t;
 
@@ -126,7 +126,7 @@ typedef struct ufifo ufifo_t;
  *
  * A handle is valid only in the process that opened it. Handle APIs return
  * @c -ECHILD for a fork-inherited handle and set @c errno to @c ECHILD. All
- * failures return a negative errno and also set @c errno to its positive
+ * handle-operation failures return a negative errno and also set @c errno to its positive
  * value. If a process dies while owning the robust data mutex, the next locker
  * discards the uncertain contents and returns @c -EOWNERDEAD; later operations
  * continue normally.
@@ -137,7 +137,8 @@ typedef struct ufifo ufifo_t;
  * @param name   Shared-memory name (must be unique and no longer than UFIFO_NAME_MAX bytes).
  * @param init   Initialization parameters (mode, hooks, alloc config).
  * @param handle [out] Receives the created FIFO handle on success.
- * @return 0 on success, negative errno on failure.
+ * @return 0 on success, negative errno on failure. Read the error from the
+ * return value; ufifo_open does not set errno on every failure path.
  * @retval -ENOENT ATTACH found no object at the requested name.
  * @retval -EAGAIN ATTACH observed an object being initialized or replaced; the caller may retry.
  */
@@ -165,14 +166,17 @@ UFIFO_API int ufifo_destroy(ufifo_t *handle);
 UFIFO_API ssize_t ufifo_size(ufifo_t *handle);
 
 /**
- * @brief Reset all read/write pointers.
+ * @brief Reset all read/write pointers, discarding unread data for all consumers.
+ * All roles may reset. With LOCK_NONE, externally exclude concurrent data
+ * copying and cursor updates. This does not erase the underlying data bytes.
  * @param handle FIFO handle.
  * @return 0 on success, or a negative errno on failure.
  */
 UFIFO_API int ufifo_reset(ufifo_t *handle);
 
 /**
- * @brief Get bytes of data currently stored.
+ * @brief Get unread bytes relative to this handle's read position.
+ * A SHARED producer uses the cached minimum consumer position, which may lag.
  * @param handle FIFO handle.
  * @return Non-negative number of bytes used, or a negative errno on failure.
  */
@@ -186,14 +190,14 @@ UFIFO_API ssize_t ufifo_len(ufifo_t *handle);
 UFIFO_API ssize_t ufifo_skip(ufifo_t *handle);
 
 /**
- * @brief Get byte-length of the next record.
+ * @brief Get byte-length of the next record, or 0/1 readiness in byte-stream mode.
  * @param handle FIFO handle.
  * @return Non-negative record size in bytes, 0 if empty, or a negative errno on failure.
  */
 UFIFO_API ssize_t ufifo_peek_len(ufifo_t *handle);
 
 /**
- * @brief Non-blocking write.
+ * @brief Write without waiting for capacity; configured mutex acquisition may block.
  * @param handle FIFO handle.
  * @param buf    Data to write.
  * @param size   Number of bytes to write.
@@ -213,7 +217,8 @@ UFIFO_API ssize_t ufifo_put(ufifo_t *handle, void *buf, size_t size);
 UFIFO_API ssize_t ufifo_put_block(ufifo_t *handle, void *buf, size_t size);
 
 /**
- * @brief Timed write.
+ * @brief Write with one monotonic deadline for data-lock and futex waits.
+ * Control-lock maintenance, hooks and data copying do not share a hard time bound.
  * @param handle   FIFO handle.
  * @param buf      Data to write.
  * @param size     Number of bytes to write.
@@ -224,7 +229,7 @@ UFIFO_API ssize_t ufifo_put_block(ufifo_t *handle, void *buf, size_t size);
 UFIFO_API ssize_t ufifo_put_timeout(ufifo_t *handle, void *buf, size_t size, long millisec);
 
 /**
- * @brief Non-blocking read.
+ * @brief Read without waiting for data; configured mutex acquisition may block.
  * @param handle FIFO handle.
  * @param buf    Buffer to receive data.
  * @param size   Buffer capacity in bytes.
@@ -244,7 +249,8 @@ UFIFO_API ssize_t ufifo_get(ufifo_t *handle, void *buf, size_t size);
 UFIFO_API ssize_t ufifo_get_block(ufifo_t *handle, void *buf, size_t size);
 
 /**
- * @brief Timed read.
+ * @brief Read with one monotonic deadline for data-lock and futex waits.
+ * Hooks and data copying do not share a hard time bound.
  * @param handle   FIFO handle.
  * @param buf      Buffer to receive data.
  * @param size     Buffer capacity in bytes.
@@ -255,7 +261,7 @@ UFIFO_API ssize_t ufifo_get_block(ufifo_t *handle, void *buf, size_t size);
 UFIFO_API ssize_t ufifo_get_timeout(ufifo_t *handle, void *buf, size_t size, long millisec);
 
 /**
- * @brief Non-blocking peek (read without consuming).
+ * @brief Peek without waiting for data or consuming; configured mutex acquisition may block.
  * @param handle FIFO handle.
  * @param buf    Buffer to receive data.
  * @param size   Buffer capacity in bytes.
@@ -275,7 +281,8 @@ UFIFO_API ssize_t ufifo_peek(ufifo_t *handle, void *buf, size_t size);
 UFIFO_API ssize_t ufifo_peek_block(ufifo_t *handle, void *buf, size_t size);
 
 /**
- * @brief Timed peek (read without consuming).
+ * @brief Peek without consuming, with one deadline for data-lock and futex waits.
+ * Hooks and data copying do not share a hard time bound.
  * @param handle   FIFO handle.
  * @param buf      Buffer to receive data.
  * @param size     Buffer capacity in bytes.

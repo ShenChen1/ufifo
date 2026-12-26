@@ -1,17 +1,18 @@
 # ufifo v2 Blocking 与 Epoll 重构设计
 
-- 状态：Proposed
+- 状态：历史提案；futex core 已落地，epoll/io_uring adapter 未实现
 - 日期：2026-09-17
 - 决策范围：blocking API、epoll adapter、通知状态与相关生命周期
-- 目标版本：ufifo v2，Linux 6.7+
+- 提案目标：ufifo v2，Linux 6.7+（adapter 要求，非当前 core 已验证的最低版本）
+- 阅读边界：本页的 adapter API、watch、raw ring 和验收要求均为方案；当前行为见 [API](ufifo-api.md) 与[源码导读](ufifo-architecture.md)
 
 ## 1. Problem 1-Pager
 
 ### Context
 
-ufifo 当前以共享内存 ring buffer 传输数据，同时用同一组 `eventfd` 支撑 blocking API 和 epoll API。匿名 `eventfd` 需要由独立 broker 进程长期持有，并通过 UDS/`SCM_RIGHTS` 分发给后续 attach 的进程。
+提案起草时，ufifo 以共享内存 ring buffer 传输数据，同时用同一组 `eventfd` 支撑 blocking API 和 epoll API。匿名 `eventfd` 需要由独立 broker 进程长期持有，并通过 UDS/`SCM_RIGHTS` 分发给后续 attach 的进程。
 
-当前实现涉及以下耦合：
+当时实现涉及以下耦合（当前 core 已删除）：
 
 - `ufifo_open()` 无条件获取 eventfd 并可能创建 broker；
 - blocking API 通过 `poll(eventfd)` 睡眠；
@@ -42,7 +43,6 @@ ufifo 当前以共享内存 ring buffer 传输数据，同时用同一组 `event
 
 ### Non-Goals
 
-- 不支持 Linux 6.7 以前的内核。
 - 不提供 eventfd、UDS、broker 或 liburing fallback。
 - 不把 io_uring SQE/CQE、ring 或 futex 地址暴露给应用。
 - 不提供严格 level-triggered adapter 语义。
@@ -54,7 +54,6 @@ ufifo 当前以共享内存 ring buffer 传输数据，同时用同一组 `event
 
 - C11；Linux 专用；最低运行内核 6.7。
 - 构建环境必须提供含 `IORING_OP_FUTEX_WAIT` 和 `FUTEX2_SIZE_U32` 的 Linux UAPI headers。
-- 不新增运行时第三方依赖。
 - 公共函数参数不超过 5 个；单函数不超过 80 行；单源码文件不超过 500 行。
 - 控制接口和数据长度接口统一使用“成功返回非负值、失败返回负 errno”；失败时同时设置
   `errno`，但调用方必须以返回值的符号判断成功或失败。
@@ -69,23 +68,11 @@ ufifo 当前以共享内存 ring buffer 传输数据，同时用同一组 `event
 5. `UFIFO_EPOLLOUT` 使用每个 watch 独立的 `write_threshold`。
 6. fork 后子进程不能继续 ctl/drain；只能本地释放继承的 adapter，然后重新创建。
 
-## 3. 现状审计与影响
+## 3. 历史审计与当前差异
 
-| 位置 | 当前职责 | v2 影响 |
-| --- | --- | --- |
-| `inc/ufifo_layout.h` | waiter、epoll armed、broker generation | ABI 重做为 RX/TX wait word |
-| `inc/ufifo_internal.h` | eventfd/broker 字段和通知 helper | 删除；加入 futex wait/notify 与本地 watch ref |
-| `src/ufifo_sync.c` | mutex、OFD lock、eventfd poll/wake | 保留锁与 OFD；eventfd 部分替换为 futex primitive |
-| `src/ufifo_opts.c` | predicate、blocking loop、数据路径通知 | 拆分文件；改用 wait word |
-| `src/ufifo_epoll.c` | 每 handle 暴露 RX/TX eventfd | 重写为 adapter/watch 层 |
-| `src/ufifo_broker*.c` | eventfd 创建、分发与 daemon 生命周期 | 删除 |
-| `src/ufifo_init.c` | open 时获取 eventfd，close 时关闭 broker 资源 | core open/close 不再创建通知 fd |
-| `README.md`、`example/epoll.c` | 说明和演示旧 eventfd API | 改为 adapter API |
-| `test/` | contract、data、concurrency、lifecycle 测试及 benchmark | 维持领域边界并替换旧 eventfd/broker 测试 |
-
-审计时 `src/ufifo_opts.c`、`test/ufifo_test.cpp` 和 `test/ufifo_bench.cpp` 曾超过新规则的 500 行限制。
-当前测试已按职责拆入 `test/contract/`、`test/data/`、`test/concurrency/`、`test/lifecycle/`、
-`test/support/` 和 `test/benchmark/`；后续实现不得重新合并成大文件。
+提案起草时 opts/sync/init 与 broker/eventfd 耦合；当前源码已经切换到单 SHM/OFD/futex，
+并按 predicate、capacity、wait-word、RX/TX policy 分层。测试组织见 [test/README](../test/README.md)。
+当前没有 adapter 头文件、watch ref、epoll 示例或 raw ring engine；后续章节保留这些能力的设计目标。
 
 ## 4. 方案比较
 
@@ -104,7 +91,7 @@ ufifo 当前以共享内存 ring buffer 传输数据，同时用同一组 `event
 | --- | --- | --- | --- |
 | 每次状态变化无条件推进 armed epoch | publisher/waiter 在同一原子修改序中排序；TSan 可见 | 无监听时仍有一次 atomic RMW；实测回退 16%–35% | 拒绝 |
 | SC predicate + 条件推进 armed epoch | 无 waiter 时 wait word 只读；无需显式 fence | x86 SC store 生成带锁交换；实测部分场景回退 25%–32% | 拒绝 |
-| release predicate + SC fence + 条件推进 epoch | 索引发布保持 release store；不增加共享状态；使用标准 C11 原子 | publisher 每次发布执行 SC fence；GCC TSan 明确警告不完整支持 fence；实测 SPSC/SHARED 回退 17%–28% | 当前实验，性能未通过 |
+| release predicate + SC fence + 条件推进 epoch | 索引发布保持 release store；不增加共享状态；使用标准 C11 原子 | publisher 每次发布执行 SC fence；GCC TSan 明确警告不完整支持 fence；实测 SPSC/SHARED 回退 17%–28% | 历史正确性 checkpoint，未通过当时性能目标 |
 | `seq + waiter count` | 可跳过无用 wake | 进程崩溃可能永久泄漏计数 | 拒绝 |
 | acquire/release predicate + 条件推进 epoch | 无 waiter 时只读；索引发布便宜 | predicate store 与 ARMED load 跨地址，弱内存模型允许 lost wake | 拒绝 |
 
@@ -159,7 +146,7 @@ Core 不知道：
 
 ### 5.2 Epoll adapter
 
-Adapter 是普通进程本地对象：
+Adapter 方案定义为进程本地对象：
 
 - 创建时拥有一个 ring fd 及其 SQ/CQ/SQE mappings；
 - 最多注册 `capacity` 个 `ufifo_t`；
@@ -169,13 +156,8 @@ Adapter 是普通进程本地对象：
 
 ### 5.3 Application
 
-应用只知道：
-
-- adapter fd 可按 `EPOLLIN` 加入现有 epoll；
-- `ufifo_epoll_drain()` 把内部 completion 转换成 ufifo readiness event；
-- 收到 IN 后读取到 `EAGAIN`；收到 OUT 后写入直到目标写入失败或不再满足阈值。
-
-应用不得监听 adapter fd 的 `EPOLLOUT`。Linux 的 ring fd 在 SQ 未满时本身会报告 `EPOLLOUT`，它不代表任何 FIFO 可写。
+方案要求应用把 adapter fd 按 EPOLLIN 加入系统 epoll，通过 drain 获取 FIFO readiness，
+然后处理 IN/OUT 至 EAGAIN 或阈值不满足。不得监听 ring fd 的 EPOLLOUT；它表示 SQ 空间，不表示 FIFO 可写。
 
 ## 6. Public API
 
@@ -239,7 +221,7 @@ int ufifo_epoll_close(ufifo_epoll_t *ep);
 `ufifo_reset()`、`ufifo_dump()`、`ufifo_close()`、`ufifo_destroy()`、`ufifo_oldest()` 和
 `ufifo_newest()` 成功返回 `0`，失败返回负 errno。所有失败路径同时设置 `errno = -ret`。
 
-因此，非阻塞数据循环应使用 `ret > 0` 判断传输成功；`ret <= 0` 都不能视为写入或读出成功。
+数据循环用 `ret > 0` 判断实际传输；`ret == 0` 仍可能是成功的零字节操作，`ret < 0` 才是错误。`ufifo_open` 不保证所有失败路径同步设置 errno；当前细节见 API 契约。
 
 ### 6.3 参数规则
 
@@ -323,7 +305,7 @@ while old has ARMED:
 - 没有 waiter 时 wait word 保持不变，也不执行 syscall；
 - 多个 waiter 共用一个 ARMED bit，成功的 waker 广播唤醒；
 - waiter 超时或进程崩溃最多留下一个 ARMED bit；下一次状态变化会清除它；
-- epoch 回绕只在 arm-to-wait 窗口内恰好发生 `2^31` 次 armed publish 时构成 ABA，作为不可实现的运行边界记录，不额外增加 64 位 ABI。
+- 32 位 epoch 存在完整周期回绕后的 ABA；当前没有额外 64 位代际检查，不声称此情形绝不可能。
 
 正确性依赖 C11 的 SC fence 顺序。令 `P` 为 predicate 的 release 发布，`F` 为紧随其后的
 SC fence，`N` 为 publisher 对 wait word 的 SC 观察，`A` 为 waiter 的 SC arm，`R` 为
@@ -333,10 +315,9 @@ waiter 又读到 `P` 之前的 predicate 值，SC fence 规则要求 `R < F`。�
 SOLE TX 的 `out`、SHARED TX 的 `cached_min_out` 都按该模型发布和复查。RX 使用单一全局
 epoch，因此 SHARED put 不再逐用户扫描 wait word。
 
-共享布局中的并发字段使用 `_Atomic` 类型和 `atomic_*_explicit` 操作。attach/create 要求
-这些原子在目标平台 lock-free，否则返回 `-EOPNOTSUPP`；size/alignment 由编译期断言和
-ABI 测试约束。C11 本身没有定义跨进程共享原子的完整可移植语义，因此本契约仍限定为
-GNU/Linux 上 GCC 的 lock-free 实现，而不是跨任意 C11 平台的承诺。
+原 `_Atomic` 与运行时 lock-free 拒绝方案已被[原子表示 ADR](ufifo-v2-atomic-representation.md)替代。
+当前使用普通标量 + GCC `__atomic`，create/attach 不再做运行时能力检查；目标平台能力为前置条件。
+共享内存原子不是任意编译器、libc 或跨架构的可移植 ABI 承诺。
 
 进程死亡本身不会唤醒睡在 RX/TX wait word 上的 waiter。robust mutex owner death 只在
 下一个 locker 获取 data mutex 时被检测；core 不承诺仅因 peer 死亡就立即结束无限等待。
@@ -352,9 +333,9 @@ monotonic absolute deadline：
 4. 释放 data lock，执行 shared futex wait。
 5. 重新获取 data lock并回到步骤 1。
 
-无限等待使用 `FUTEX_WAIT`；超时使用上述 deadline，它同时约束首次 data-lock
+当前 blocking/timed 均使用 `FUTEX_WAIT_BITSET`，blocking deadline 为 NULL；deadline 约束首次 data-lock
 获取、futex wait 和 wake 后的 data-lock 重获取，spurious wake 不得重置。`EAGAIN`
-视为状态变化并重试；`EINTR` 和 `ETIMEDOUT` 按现有 API 错误约定返回。
+视为状态变化并重试；`EINTR` 和 `ETIMEDOUT` 返回错误。ctrl_mutex、hook、扫描和复制未被完整约束，不是整个函数耗时的硬上限。
 
 ### 8.4 状态变化映射
 
@@ -499,35 +480,9 @@ adapter 保存创建者 PID：
 
 ## 14. 文件边界
 
-建议最终拆分：
-
-```text
-inc/ufifo.h                 core public API
-inc/ufifo_epoll.h           adapter public API
-inc/ufifo_layout.h          shared ABI
-inc/ufifo_internal.h        core internal contract
-src/ufifo_data.c            nonblocking put/get/peek/seek
-src/ufifo_wait.c            wait word + blocking loops
-src/ufifo_sync.c            mutex/OFD primitives
-src/ufifo_epoll.c           public adapter + watch state machine
-src/ufifo_uring.c           raw ring setup/submit/CQ/cancel boundary
-src/ufifo_uring.h           private raw ring declarations
-test/contract/                public API、errno 与 shared layout contract
-test/data/                    record/tag 与 data-path regression
-test/concurrency/             wait primitive、wake race 与并发 topology
-test/lifecycle/               attach/destroy/reap、crash 与 generation recovery
-test/support/                 shared fixtures、parameter matrix 与 adapter
-test/benchmark/               standalone performance benchmark
-```
-
-删除：
-
-```text
-src/ufifo_broker.c
-src/ufifo_broker_main.c
-ufifo-broker CMake/install target
-旧 eventfd helper、字段、API、示例和 broker tests
-```
+当前 core 文件边界以[源码导读](ufifo-architecture.md)为准。
+提案新增 `inc/ufifo_epoll.h`、`src/ufifo_epoll.c` 与私有 raw ring engine；这些文件尚不存在。
+旧 broker/eventfd 源文件、目标与公开 API 已从当前 core 删除，后续 adapter 不恢复旧通知路径。
 
 ## 15. 实施与验证
 

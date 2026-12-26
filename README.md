@@ -3,110 +3,100 @@
 [![CI](https://github.com/ShenChen1/ufifo/actions/workflows/ci.yml/badge.svg)](https://github.com/ShenChen1/ufifo/actions/workflows/ci.yml)
 [![Release](https://github.com/ShenChen1/ufifo/actions/workflows/release.yml/badge.svg)](https://github.com/ShenChen1/ufifo/actions/workflows/release.yml)
 
-**ufifo** is a lightweight, high-performance shared-memory ring-buffer FIFO library for C and C++. It provides flexible synchronization options and supports both raw byte-stream and structured record modes.
+**ufifo** is a lightweight shared-memory FIFO library for C and C++ on Linux. Pass byte streams or structured records between processes, distribute work among consumers, or broadcast data to multiple readers. Choose the locking and waiting modes that fit your worker pool or data pipeline, with no broker process to run.
 
-## Why ufifo? (Comparison)
+## Choosing a local IPC mechanism
 
-While there are many IPC and message-passing solutions available, **ufifo** is designed specifically to fill the gap for a lightweight, dependency-free shared-memory ring buffer with advanced data distribution patterns. Built with C11 atomics, it targets GNU/Linux systems.
+Use the [documentation index](docs/README.md) for the [API contract](docs/ufifo-api.md), [implementation guide](docs/ufifo-architecture.md) and validation records.
 
-Here is how `ufifo` compares to other common alternatives:
-
-| Feature | **ufifo** | POSIX Message Queues | Named Pipes (FIFOs) | ZeroMQ (IPC) |
+| Feature | **ufifo** | [POSIX Message Queues](https://man7.org/linux/man-pages/man7/mq_overview.7.html) | [Named Pipes (FIFOs)](https://man7.org/linux/man-pages/man7/pipe.7.html) | [ZeroMQ (IPC)](https://libzmq.readthedocs.io/en/latest/zmq_ipc.html) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Transport** | **Shared Memory** | Kernel IPC | Kernel VFS | Sockets / Shared Memory |
-| **Performance & Latency** | **Extremely High / Low** | Medium | Medium | High / Medium |
-| **Data Modes** | **Byte-Stream & Record** | Record only | Byte-Stream only | Record only |
-| **Distribution** | **Compete** (`SOLE`) & **Broadcast** (`SHARED`) | Compete only | Compete only | Pub/Sub, Req/Rep, etc. |
-| **Blocking Waits**| **Shared futex wait words**| Kernel managed | `poll` / `epoll` | Internal / `zmq_poll` |
-| **Locking Strategy** | **Configurable** (None, Thread, Process) | Kernel Managed | Kernel Managed | Internal / Complex |
+| **Transport** | **Shared memory** | Kernel message queue | Kernel pipe buffer | UNIX domain sockets |
+| **Data Modes** | **Byte streams & custom records** | Messages | Byte streams | Messages |
+| **Distribution** | **Competing** (`SOLE`) & **broadcast** (`SHARED`) | Competing receivers | Competing readers | [Pub/Sub, Push/Pull, Req/Rep](https://libzmq.readthedocs.io/en/latest/zmq_socket.html) |
+| **Blocking Waits** | **Shared futex wait words** | Kernel managed | Blocking I/O | Managed by libzmq |
+| **Data Synchronization** | **Configurable** (None, Thread, Process) | Kernel managed | Kernel managed | Managed by libzmq |
 
-**Key Takeaway:** If you need a hyper-fast, customizable shared-memory ring buffer that can handle both raw byte streams and structured records—and support broadcast to multiple readers across processes—`ufifo` is the perfect fit.
+<!-- TODO(performance): After the README revisions, benchmark throughput and latency against POSIX message queues, named pipes, and ZeroMQ IPC under matched hardware, payload sizes, topologies, waiting modes, and operation counts before adding performance ratings. -->
+
+**Choose ufifo** for local data pipelines that need a shared-memory ring, application-defined record formats, and a choice between competing consumers and broadcast readers.
 
 ## Key Features
 
-- **Shared-Memory IPC, Zero Kernel Overhead**: Communicate between processes on the same machine at near-memcpy speed. No system calls on the data hot-path — just direct reads and writes to `mmap`'d memory.
-- **Two Delivery Models, One API**:
-  - `SOLE` — Work queue: each message is consumed by exactly one reader. Scale consumers up or down freely.
-  - `SHARED` — Broadcast: every attached reader receives the full stream independently, each at its own pace.
-- **Lock-Free SPMC Broadcast**: Pair `LOCK_NONE` with `SHARED` mode for true zero-contention fan-out. One producer, N consumers, no mutex in the data path — ideal for real-time video/sensor/market-data distribution.
-- **Futex-Based Backpressure**: Blocking readers and writers sleep directly on shared 32-bit wait words. The uncontended data path performs no notification syscall, and a publish wakes all waiters for the affected direction.
-- **Explicit Crash Recovery**: Dead consumers are reaped automatically. If a process dies while holding the robust data mutex, the next locker discards the uncertain ring contents, returns `-EOWNERDEAD`, and restores service for later operations.
-- **Record Mode with Tag Seeking**: Beyond raw byte streams, push structured records with user-defined boundaries. Tag records and jump directly to the `oldest` or `newest` matching entry, skipping stale data in O(n) scan — perfect for frame-accurate video playback or sensor replay.
-- **Custom Serialization Hooks**: Plug in your own `recput`/`recget` callbacks to serialize and deserialize directly inside the ring buffer. The library hands you the raw split-buffer pointers — you control the format, no intermediate copies.
-- **Customizable Diagnostics**: Inject your own logging callback via `ufifo_set_log_handler` to integrate `ufifo` warnings and debug outputs seamlessly into your application's logging infrastructure.
-- **Safe Across Versions**: A version stamp is embedded into shared memory at creation time. If a client links against an incompatible library version, `ufifo_open` rejects it immediately — no silent corruption.
-- **Three Blocking Flavors**: Every read/write operation comes in non-blocking, blocking (futex-based), and timed variants (`_block`, `_timeout`), so you choose the back-pressure strategy that fits your architecture.
-- **Unambiguous Results**: Data and length APIs return the actual byte count when `ret >= 0`; handle control APIs return `0` on success. These handle APIs return the corresponding negative `errno` on failure and also set `errno`.
-- **Lightweight, No External Dependencies**: Pure C11 + POSIX. No Boost, no Protobuf, no ZeroMQ runtime — just link against `librt` and `libpthread`.
+- **Shared-Memory IPC** — Exchange data between local processes through a shared ring, with broadcast readers using the same payload storage.
+- **One Named Shared-Memory Object** — Keep control metadata and data together in a single FIFO that processes can open by name.
+- **Producer and Consumer Roles** — Choose producer, consumer, or combined handles to match your application's data flow.
+- **Two delivery models**
+  - `SOLE` — Readers compete for data through one shared read position.
+  - `SHARED` — Each reader receives data published after it registers.
+- **Built-In Backpressure** — Choose non-blocking, blocking, or timed operations. Blocking calls wait for data or space without an application polling loop.
+- **Crash Recovery** — Supports abandoned-reader cleanup and lock-owner recovery in process-lock mode, allowing later operations to resume.
+- **Tagged Records** — Tag your records and locate the oldest or newest match to select relevant data or skip stale entries.
+- **Custom Serialization Hooks** — Encode and decode your own record format directly in the ring without an intermediate serialization buffer.
+- **Customizable Diagnostics** — Connect library diagnostics to your application's logging system through a custom callback.
+- **Shared-Memory Compatibility Checks** — Reject incompatible shared-memory layouts when attaching to an existing FIFO.
+- **No Third-Party Runtime Dependencies** — Integrate a C library with a C++ compatible API, without deploying a broker or an additional messaging runtime.
 
 ## Common Topologies & Use Cases
 
-`ufifo`'s configuration flexibility allows it to adapt perfectly to wildly different system architectures. Here are the three most mainstream paradigms:
+Choose a topology based on whether readers should share the work or each receive the stream, and whether producers and consumers need data locking.
 
-### 1. Lock-Free SPMC Broadcast (The Performance King)
+### 1. SPMC Broadcast without a Data Mutex
 `UFIFO_LOCK_NONE` + `UFIFO_DATA_SHARED` (Single-Producer, Multi-Consumer)
 
-- **Scenario**: High-frequency market data tickers, realtime video frame fan-outs, or IoT sensor telemetry distribution.
-- **The Magic**: By combining `LOCK_NONE` with the `SHARED` broadcast mode, each reader is assigned its own independent read pointer. The single producer writes data and updates the write pointer using C11 atomic operations. Since no two processes try to modify the same variable simultaneously, no locks are needed.
-- **The Advantage**: **Actual Zero-Contention.** The single producer broadcasts to N disparate worker processes seamlessly. Consumers fetch data completely lock-free, delivering unparalleled latency benchmarks that crush traditional mutex-bound IPC pipelines.
-- **Self-Healing**: If a consumer process crashes, its stale read pointer could block the entire ring buffer. ufifo automatically detects the dead process via OFD lock probing and reaps its slot on the next write attempt — no manual cleanup, no stalled producers.
+- **Scenario** — Share market data, video frames, or sensor telemetry with multiple local processing stages.
+- **Setup** — Use one producer-role handle and a separate consumer handle for each reader, with one execution context advancing each reader's position. Register readers before publishing the data they need.
+- **The Advantage** — One write makes data available to all registered readers through the same ring. Each reader advances independently, without a data mutex. Slow readers apply backpressure to the producer.
+- **Recovery** — When capacity is insufficient, the producer can reclaim abandoned reader slots using OFD lock probes. Reclaiming a slot requires the control mutex.
 
 ### 2. Robust MPMC Worker Pool
 `UFIFO_LOCK_PROCESS` + `UFIFO_DATA_SOLE` (Multi-Producer, Multi-Consumer)
 
-- **Scenario**: Work-stealing schedulers, API request load balancers, or distributed job processors.
-- **The Magic**: Multiple processes safely compete for the exact same payload stream. `SOLE` mode guarantees that any given message is consumed by *exactly one* worker dynamically based on who grabs the lock first.
-- **The Advantage**: Highly decoupled scaling with explicit crash detection. `PTHREAD_MUTEX_ROBUST` prevents permanent mutex deadlock; the recovering operation reports `-EOWNERDEAD` instead of consuming uncertain payloads. Dead workers' registration slots are automatically recycled.
+- **Scenario** — Feed background workers, parallel decoders, or local processing services from multiple producers.
+- **Operation** — A process-shared data mutex serializes writes and reads. Consumers share one read position. Configure record hooks when each read should consume a complete job.
+- **The Advantage** — Workers draw from the same queue, so available consumers can take the next item without a separate dispatcher process.
+- **Recovery** — If the data-mutex owner dies, the next locker discards uncertain contents and reports `-EOWNERDEAD`. Later operations can continue. Applications decide how to retry or recover lost jobs.
 
 ### 3. Bounded Blocking Pipeline
 `UFIFO_LOCK_PROCESS` + `ufifo_put_block()` / `ufifo_get_block()`
 
-- **Scenario**: Process pipelines that need strict backpressure without polling loops or helper processes.
-- **The Magic**: Readers arm a receive wait word only while the FIFO is empty; writers arm a transmit wait word only while capacity is insufficient. A sequentially consistent fence orders readiness publication before the publisher observes the wait word; the waiter uses sequentially consistent arm and predicate recheck operations to close the lost-wakeup window.
-- **The Advantage**: Idle workers consume no CPU. The no-waiter hot path reads the wait word but neither modifies it nor executes a notification syscall.
+- **Scenario** — Connect processing stages that should wait for data or capacity instead of polling.
+- **Operation** — Writers wait when there is insufficient room for a write. Readers wait when the FIFO is empty. Shared futex waits release the data mutex while sleeping and reacquire it before continuing.
+- **The Advantage** — Fixed ring capacity provides backpressure, and blocked workers sleep without an application polling loop. Notifications avoid the wake syscall when no wait is armed.
+- **Shutdown** — Use `_timeout` variants to handle prolonged data or space waits, and coordinate termination explicitly. Peer exit does not signal EOF or automatically wake blocked operations.
 
 ## Quick Start
 
-### Byte Stream Mode
+After [building the project](#build-instructions), run `./build/bin/bytestream` from the repository root to try basic byte-stream operations. Then explore the examples in [`example/`](example/) to find the mode that fits your application.
 
-In byte stream mode, `ufifo` acts like a traditional pipe. Data is pushed and pulled seamlessly without any structural constraints.
+- **Byte Streams** ([`bytestream.c`](example/bytestream.c)) — Start with writing, reading, peeking, and skipping data in the ring.
+- **Records** ([`record.c`](example/record.c)) — Read variable-length records with application-defined boundaries.
+- **Tagged Records & Seeking** ([`record-tag.c`](example/record-tag.c)) — Locate the oldest or newest record with a matching tag and skip stale entries.
+- **Custom Serialization** ([`record-tag-cb.c`](example/record-tag-cb.c)) — A same-process example of encoding and decoding records directly in the ring.
+- **SPMC Broadcast** ([`nolock.c`](example/nolock.c)) — See one producer deliver the same record stream to four independent consumers.
+- **Threaded Pressure Test** ([`pressure.c`](example/pressure.c)) — Exercise five producers and five consumers with verbose logging. Use the [benchmark suite](#performance--benchmarks) for performance measurement.
 
-### Record Mode
+## Operating limits
 
-Record mode enables atomic message delivery. You define a hook (`recsize`) to tell `ufifo` the byte length of the record. `ufifo` will then ensure reads are always aligned to your record boundaries, even dealing with ring-buffer wraparound automatically.
-
-## Pros and Cons
-
-Based on its architectural design, `ufifo` has several distinctive advantages and some inherent limitations:
-
-### Pros
-
-- **Lock-Free Operation (`UFIFO_LOCK_NONE`)**: Uses explicit C11 acquire/release publication for supported single-producer topologies and bypasses kernel space while no thread needs to sleep.
-- **Multi-Layer Crash Detection**: Combines robust mutex owner-death recovery, OFD lock-based liveness detection, and automatic dead-reader reaping.
-- **Race-Free Lifecycle**: OFD file locking serializes initialization, attach, destroy, and force without sleep/retry polling inside the core.
-- **Versatile Distribution Modes**: Natively supports both `SOLE` (competing consumers, perfect for worker pools) and `SHARED` (broadcast/pub-sub topologies).
-- **Process-Shared Futex Waits**: Blocking and timed operations wait directly on shared RX/TX words, with no broker process or descriptor distribution protocol.
-- **Zero-Allocation Record Hooks**: Custom callbacks (`recsize`, `recput`, `recget`) enable direct serialization/deserialization within the shared ring buffer, avoiding intermediate memory copies.
-- **Lightweight & Dependency-Free**: Relies exclusively on standard C11/POSIX interfaces with no external third-party dependencies.
-
-### Cons
-
-- **Local IPC Only**: Restricted to communication within a single machine. Because it uses POSIX shared memory (`shm_open` and `mmap`), it cannot span across network boundaries.
-- **Fixed Power-of-Two Capacity**: The buffer size is established during initialization and must be a power of two. It cannot dynamically allocate more memory or grow to accommodate traffic spikes once initialized.
+- **Fixed capacity** — The library rounds the requested byte count up to a power of two, with a minimum capacity of two bytes. A FIFO cannot grow after creation.
+- **Producer and reader ownership** — With `UFIFO_LOCK_NONE`, serialize writers externally and allow only one execution context per read position. Coordinate resets and closes with all affected operations.
+- **Lifecycle** — After `fork()`, open fresh handles in the child. An inherited handle returns `-ECHILD`. Close releases a handle. Destroy also removes the object and requires exclusive access.
+- **Platform** — The implementation uses Linux futexes, OFD locks, POSIX shared memory and process-shared mutexes. `UFIFO_LOCK_THREAD` lacks the owner-death recovery of `UFIFO_LOCK_PROCESS`.
 - **Shared-memory compatibility** — Both SOLE and SHARED use layout ABI 25. Stop all participants and recreate existing FIFOs when upgrading from ABI 4 or 24. Attach returns `-EPROTO` for an incompatible layout. The shared library retains SONAME `libufifo.so.2`.
-- **Fork Boundary**: A handle belongs to the process that opened it and inherited handles return `-ECHILD`. PID tracking follows POSIX `fork()` through `pthread_atfork`; bypassing libc with raw `fork`/`clone` syscalls is outside this contract.
-- **Platform Specificity**: Designed around Linux-specific semantics such as futexes, `F_OFD_SETLK` liveness detection, POSIX shared memory, and robust mutexes. This significantly limits portability to non-Linux environments like macOS or Windows.
-- **Setup Complexity**: Utilizing the advanced record mode and custom hooks requires writing specific serialization callbacks, making the initial setup slightly more complex than a basic pipe or POSIX Message Queue.
 
 ## Performance & Benchmarks
 
-`ufifo` expresses shared-memory publication with C11 atomic objects and operations. GCC 15.2 emits TSan atomic hooks for these operations, but also warns that `atomic_thread_fence` is not fully supported by TSan; sanitizer success is therefore supporting evidence, not a proof of the fence handshake.
+The library publishes cursors with GCC `__atomic` operations. When data and space are ready, `UFIFO_LOCK_NONE` skips the data mutex. A writer under pressure may scan reader slots, probe OFD locks or take the control mutex. RX and TX wait words occupy separate cache lines. A notification calls `FUTEX_WAKE` only when the corresponding word was armed.
 
-- **Lock-Free Operation (`UFIFO_LOCK_NONE`)**: Achieves peak performance, isolating the memory barrier cost without contention. The ctrl/data dual-lock architecture ensures that even administrative operations (register/unregister) never block the hot data path.
-- **Multithreaded Load**: Throughput remains highly efficient even under heavy load (MPSC scenarios) thanks to process-shared robust mutexes minimizing wait times.
-- **Armed-Epoch Notification**: A producer or consumer advances the corresponding epoch and issues `FUTEX_WAKE` only when the previous state was armed. RX and TX epochs occupy separate cache lines to avoid false sharing.
+For cross-process broadcast, measure messages delivered to **every** reader. The default run needs four available physical cores. See the [benchmark guide](test/benchmark/README.md) for the 18-case matrix, integrity checks and saved results.
 
-You can run the benchmark suite directly on the target hardware:
+```bash
+cmake -S . -B build/perf -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+cmake --build build/perf --target ufifo_spmc
+python3 -B test/benchmark/spmc/current.py build/perf
+```
+
+For API operations per second within one process, run the thread benchmarks after a regular build.
 
 ```bash
 ./build/bin/ufifo_bench 1 --repetitions=5
@@ -125,26 +115,29 @@ additional runs. Use `--json` for machine-readable output and `--no-pin` only wh
 cmake -B build
 
 # Build the project
-cmake --build build -j$(nproc)
+cmake --build build -j"$(nproc)"
 ```
 
-To enable Code Coverage or Sanitizers, you can pass the respective options during the configuration step:
+To enable Code Coverage or Sanitizers, you can pass the respective options in separate build directories.
 
 ```bash
 # Enable Code Coverage
-cmake -B build -DCOVERAGE=ON
+cmake -B build/coverage -DCOVERAGE=ON
 
 # Enable Address and Undefined Behavior Sanitizers
-cmake -B build -DSANITIZER="asan,ubsan"
+cmake -B build/asan -DSANITIZER="asan,ubsan"
+
+# Enable ThreadSanitizer (TSan)
+cmake -B build/tsan -DSANITIZER="tsan"
 ```
 
 ## Running Tests and Examples
 
-The project uses CTest for testing. To run the tests:
+After building the default targets, use CTest for the full suite. Add `-L quick` for routine checks or `-L stress` for sustained concurrency. The [test guide](test/README.md) lists the labels for each area.
 
 ```bash
 cd build
-ctest --output-on-failure
+ctest --output-on-failure --no-tests=error
 ```
 
 The compiled examples can be found in the `build/bin` directory.

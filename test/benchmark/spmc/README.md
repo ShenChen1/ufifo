@@ -2,7 +2,7 @@
 
 只测当前库请先看[日常广播基准](../README.md)。以下流程用于固定版本对照，需要旧提交和 broker。
 
-此工具独立于默认 ufifo_bench 和 CTest。在 Linux 上对本地 e9e489b 和当前 dev 工作区执行普通字节流 SHARED/NONE 广播。
+此工具独立于默认 ufifo_bench 和 CTest。在 Linux 上对本地 e9e489b 和当前 dev 工作区执行普通字节流 SHARED/NONE 广播。参见[读者进度调整后的对照](../../../docs/adr/0005-two-reader-broadcast.md)。
 
 ## 运行
 

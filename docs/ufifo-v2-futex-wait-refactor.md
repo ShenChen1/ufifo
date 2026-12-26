@@ -1,21 +1,21 @@
 # ufifo v2 futex 等待协议重构设计
 
-状态：结构分层已落地；实施与验证见 `ufifo-v2-futex-refactor-implementation.md`
+状态：当前协议说明；结构分层已落地，历史实施见[落地记录](ufifo-v2-futex-refactor-implementation.md)
 日期：2026-09-29
 范围：当前开发分支中的阻塞、超时、唤醒及其与数据发布、锁和生命周期的关系
-结论：先做保持行为不变的结构重构；不替换现有 lost-wakeup 协议
+结论：保留 arm/recheck/notify 握手；第 14 节是原重构路线，不表示当前仍未实现分层
 
 ## 1. Problem 1-Pager
 
 ### Context
 
-`kfifo` 已经把无锁数据搬运路径收敛成了成熟、很小的一组操作：生产者发布 `in`，消费者发布 `out`，另一侧以 acquire 或更强顺序读取相应位置。真正难读的部分不在环形缓冲区，而在“条件不满足以后怎样睡眠，以及条件改变以后怎样保证一定能被看见”。
+`kfifo` 已经把无锁数据搬运路径收敛成了成熟、很小的一组操作：生产者发布 `in`，消费者发布 `out`，另一侧用 acquire 读取相应位置。真正难读的部分不在环形缓冲区，而在“条件不满足以后怎样睡眠，以及条件改变以后怎样保证一定能被看见”。
 
 当前 futex 相关逻辑分散在：
 
 - `src/ufifo_wait_word.c`：arm、futex syscall、notify；`src/ufifo_wait.c`：RX/TX 等待策略；
 - `inc/ufifo_predicate.h`：读写谓词；`src/ufifo_capacity.c`：cached-min 维护；`src/ufifo_opts.c`：数据发布；
-- `src/ufifo_state.c`：reset、skip、seek 带来的状态改变；
+- `src/ufifo_state.c`：reset、skip；seek 位于 `src/ufifo_opts.c`；
 - `src/ufifo_init.c`：注册、注销和共享消费者最小游标更新；
 - `src/ufifo_sync.c`：锁恢复、owner-death 恢复和补偿唤醒；
 - `inc/kfifo.h`、`inc/utils.h`：数据位置和原子操作的内存序。
@@ -58,10 +58,10 @@ publish -> notify -------+
 
 ### Constraints and assumptions
 
-- 项目仍在开发阶段，因此本轮不以 ABI 兼容为约束；
+- 结构重构不改变 API/布局；role 初始化结构的兼容边界见 [API 契约](ufifo-api.md)；
 - 生产者允许调用 reset，reset 后必须能释放写侧等待；
 - `UFIFO_LOCK_NONE` 也必须满足等待协议，不能依赖 mutex 偶然建立顺序；
-- 本次纯重构保留 HEAD 的 C11 `_Atomic` 表示及 C++ GCC builtin 兼容层；role、原子表示替换和快路径内存序优化仍未提交；
+- 当前工作区使用 GCC `__atomic` builtins；本文中的 acquire、release、SC 指对应的 GCC 原子内存序，不扩大成任意平台、任意编译器的形式化承诺；
 - 单元测试、TSan 和 QEMU 都是证据的一部分，但都不是弱内存硬件上的形式化证明。
 
 ## 2. 先记住三个结论
@@ -98,7 +98,7 @@ publish -> notify -------+
 | 状态 | 含义 | 谁发布 | 谁观察 |
 | --- | --- | --- | --- |
 | `kfifo.in` | 已完成写入的数据尾部 | 生产者，release | 消费者，acquire/SC |
-| sole `out` | 单消费者已释放的数据头部 | 消费者，release | 生产者，acquire/SC |
+| sole `out` | 竞争消费者共用的已释放数据头部 | 消费者，release | 生产者，acquire/SC |
 | per-user `out` | 每个共享消费者的进度 | 对应消费者，release | 最小值维护逻辑 |
 | `cached_min_out` | 共享模式下生产者使用的最慢消费者位置 | 消费者、注册/注销、回收逻辑 | 生产者，acquire/SC |
 | `rx_wait` | 读者等待 epoch | 读者 arm，写者 notify | futex RX 协议 |
@@ -113,11 +113,11 @@ publish -> notify -------+
 
 RX 的事实来源比较直接：生产者推进 `in`。TX 在 shared 模式更复杂：真正限制空间的是所有存活消费者中的最小 `out`，生产者热路径优先读取 `cached_min_out`，必要时才扫描或回收。
 
-### 3.3 待独立提交的 `role` 不改变协议
+### 3.3 `role` 只控制能力，不改变协议
 
-- 工作区的 producer role 允许 put/reset，不占消费者 slot；
-- 工作区的 consumer/duplex handle 按其角色拥有消费者位置和消费能力；
-- role 校验应在进入等待协议之前失败；这些权限变化不属于本次纯重构提交；
+- `UFIFO_ROLE_PRODUCER`：允许 put/reset，不占消费者 slot；
+- consumer/duplex：登记槽并允许 get/peek/skip/oldest/newest，consumer 禁止 put；reset 不受 role 限制；
+- role 校验应在进入等待协议之前失败；
 - 一旦进入 RX 或 TX 等待，使用的仍是同一套 arm/recheck/notify 协议。
 
 特别地，生产者 reset 会把 FIFO 恢复为空，因此它改变的是 TX 谓词：可能从“空间不足”变为“空间足够”，所以当前行为是通知写者，而不是把 reset 当成普通写入去通知读者。
@@ -152,15 +152,18 @@ wait word 不记录精确 waiter 数量。32 位 epoch 会回绕，不能声称�
 ### 5.1 put：等待空间并发布数据
 
 ```text
-ufifo_put[_timeout]
-  -> handle/参数检查
-  -> 生成一次绝对 deadline
+ufifo_put / ufifo_put_block / ufifo_put_timeout
+  -> handle/role/长度检查
+  -> timed 时生成一次绝对 deadline
   -> 获取 data lock
-  -> __ufifo_tx_available_fast()      # 本次保留 HEAD 的 SC 读取
-  -> 若空间不足：__ufifo_wait_for_space()
-       -> shared 模式刷新 cached_min / 回收死消费者
+  -> 非阻塞写先用 acquire 检查容量，SOLE 空间不足直接返回 -EAGAIN
+  -> 阻塞和限时写进入 __ufifo_wait_for_space()，SHARED 非阻塞写只在空间不足时进入
+       -> 用 acquire 检查容量，SHARED 空间不足时刷新 cached_min
+       -> 若刷新了缓存，NONE 已够写时跳过存活查询，其余情况尝试回收死消费者
+       -> 空间足够时返回可写长度，非阻塞写仍不足时返回 -EAGAIN
        -> __ufifo_wait_arm(tx_wait)    # SC RMW
-       -> __ufifo_tx_available_after_arm() # SC 重新检查
+       -> SHARED 重扫活槽，推进最慢位置时通知 TX
+       -> __ufifo_tx_available_after_arm() # SC 重新检查，有进展时重走循环
        -> 若仍不足：解锁 -> futex wait -> 带同一 deadline 重新加锁
        -> 循环重查
   -> kfifo 写入并 release 发布 in
@@ -168,20 +171,20 @@ ufifo_put[_timeout]
   -> 解锁
 ```
 
-第一次 unused-length 检查可以独立评估是否改成 acquire：若快路径已满足就不睡眠，arm 后的 SC 重新检查才承担 lost-wakeup 正确性责任。本次只分层，仍保留 HEAD 的 SC 读取。
+第一次 unused-length 检查使用 acquire 是合理的：若快路径已经满足，根本不需要进入睡眠协议；若不满足，arm 后的 SC 重新检查才承担 lost-wakeup 正确性责任。
 
 ### 5.2 get：等待数据并释放空间
 
 ```text
-ufifo_get[_timeout]
-  -> handle/参数检查
-  -> 生成一次绝对 deadline
+ufifo_get / ufifo_get_block / ufifo_get_timeout
+  -> handle/role 检查
+  -> timed 时生成一次绝对 deadline
   -> 获取 data lock
-  -> 检查可读长度
-  -> 若无数据：__ufifo_wait_for_data()
-       -> SC 检查 in
+  -> 非阻塞读用 acquire 检查 in，空读返回 -EAGAIN
+  -> 阻塞和限时读进入 __ufifo_wait_for_data()
+       -> SC 检查 in，可读时返回就绪标记或记录长度
        -> __ufifo_wait_arm(rx_wait)    # SC RMW
-       -> SC 重新检查 in
+       -> SC 重新检查 in，可读时回到循环首
        -> 若仍为空：解锁 -> futex wait -> 带同一 deadline 重新加锁
        -> 循环重查
   -> kfifo 读取并 release 发布 out
@@ -192,11 +195,14 @@ ufifo_get[_timeout]
 
 shared 消费者推进自己的 `out` 不一定释放全局空间。只有最慢消费者位置前移，TX 谓词才可能变真，所以通知点绑定到 `cached_min_out` 的有效推进。
 
+SHARED/NONE 的纯消费者在追上写端时扫描。其他 SHARED 读者在消费前位置等于缓存时扫描。
+两类读者若要省略扫描，都须在发布 out 后执行 SC 栅栏并用 SC 读取 TX，看到已登记就扫描。
+
 ### 5.3 其他 TX publisher
 
 除正常 get 外，以下路径也可能让写者获得空间：
 
-- `ufifo_skip` / `ufifo_seek` 推进消费者位置；
+- `ufifo_skip` / `ufifo_oldest` / `ufifo_newest` 推进消费者位置；
 - `ufifo_reset` 把逻辑位置重置为空；
 - shared 消费者 unregister/close 后重新计算最小位置；
 - 注册或 attach 改变有效消费者集合并推进 cached minimum；
@@ -263,9 +269,19 @@ F -> N -> A -> R -> F
 
 - RX publish：生产者 release 发布 `in`；
 - RX recheck：消费者 arm 后 SC 读取 `in`；
-- TX publish：消费者 release 发布 `out`，或 release/SC 更新 `cached_min_out`；
-- TX recheck：生产者 arm 后 SC 读取有效 `out`/`cached_min_out`；
+- TX publish：消费者 release 发布 `out`，或以 acq_rel CAS 推进 `cached_min_out`（reset 用 release）；
+- TX recheck：SOLE 在 arm 后 SC 读取 out。SHARED 在 arm 后先经 SC 栅栏扫描实际活槽，然后 SC 读取 cached_min_out。
 - notify：SC fence，SC load wait word，CAS 奇数到下一偶数，再 futex wake。
+
+### SHARED 中缓存落后的窗口
+
+写者需要四字节，两个读者的位置依次为 0 和 3。写者刚检查过空间，第一个读者推进到 4，扫描时看到第二个读者仍在 3。
+第二个读者此时也推进到 4，旧位置与缓存 0 不同，未观察到写者登记。第一个读者随后只发布刚才观察到的 3。
+如果写者这时登记，只看缓存会错误地睡下。登记后重扫可看到两个 4。若只推进到 3，通知也会使本次 epoch 失效，写者应带原 deadline 重新判断。
+
+活槽改变或 TX 登记后，汇总入口的 SC 栅栏把本端发布排在观察其他槽之前。读者跳过扫描前的 SC 栅栏和 TX 检查与写者登记后的栅栏及扫描配对。
+读者未观察到本次登记时，写者的登记后扫描承担发现进展的责任。读者看到登记时，即使旧位置与缓存不同也会汇总。
+详细验证见[读者进度决策](adr/0003-shared-reader-progress.md)。这项检查同样适用于将来需要等待 TX 的观察者。
 
 ## 8. futex、锁与 timeout 的边界
 
@@ -287,13 +303,13 @@ F -> N -> A -> R -> F
 
 ### 8.3 一个操作只生成一次绝对 deadline
 
-timeout 覆盖完整操作，而不只是 futex syscall：
+一个 deadline 同时约束以下等待阶段，而不只是 futex syscall：
 
 ```text
 初次获取 data lock + 多轮 predicate/wait + 每次重新获取 data lock
 ```
 
-deadline 在公开操作入口生成一次，使用 `CLOCK_MONOTONIC` 的绝对时间，并在所有阶段复用。每轮等待重新计算相对 timeout 会让总耗时无限延长，是不能接受的语义变化。
+deadline 使用 `CLOCK_MONOTONIC` 绝对时间，在初次 data lock、futex 和 relock 复用；不能每轮重置。ctrl_mutex、扫描、hook、复制和调度未受完整截止控制，因此不是整个调用耗时的硬上限。
 
 ## 9. 生命周期与故障恢复
 
@@ -314,18 +330,19 @@ owner-death 恢复可能重置数据位置或修复消费者表。恢复完成�
 
 生产者 reset 是明确支持的行为。它必须：
 
-1. 校验 handle 后进入正常同步边界（当前 reset 不额外限制 role）；
-2. 一致地重置 `in`、有效 `out` 及 shared cached minimum；
-3. 发布新状态后通知 TX waiter；
+1. 校验 handle 后按所选模式取数据锁。SHARED 再取控制锁，避免与读者登记、注销交错。
+2. 一致地重置 `in`、有效 `out` 及 shared cached minimum。SHARED 重置后释放控制锁。
+3. 发布新状态后通知 TX waiter，再释放数据锁。
 4. 不把 reset 后的空状态误报成 RX 可读。
 
-## 10. 当前代码的主要可读性问题
+NONE 跳过数据锁，应用须自行排除并发数据复制和游标更新。登记与重置的交错见 [P1 验证](stability/p1.md)。
 
-1. **事实、策略和 syscall 混在一起**：空间计算、死消费者回收、arm、解锁和 futex 都在等待路径附近，读者很难区分哪一步属于正确性协议。
-2. **内存序通过零散函数名表达**：fast 与 after-arm 已经不同，但尚未形成统一的 predicate 词汇和审查规则。
-3. **notify 的调用面很宽**：正确调用点横跨 opts/state/init/sync，新增状态变更时容易漏掉。
-4. **RX/TX 看似对称，事实来源却不同**：过度泛化成 callback 状态机会隐藏 shared cached-min 和回收逻辑。
-5. **旧文档混入未来方案**：blocking、epoll、broker、io_uring 和历史实验放在一起，不适合作为当前 futex 实现的入门材料。
+## 10. 重构后的维护重点
+
+事实查询、容量刷新、等待字 syscall、RX/TX 策略已经分层；当前路径见[源码导读](ufifo-architecture.md)。
+notify 调用仍横跨 opts/state/init/sync，新增 publisher 时必须检查发布顺序与通知方向。
+RX 根据已发布的 in 判断就绪。SHARED TX 用 cached minimum 快速判断，空间不足或登记等待后须复查活跃读者的位置。
+第 11–14 节保留原决策及阶段路线；其结构目标已经落地，性能实验和额外保证仍需独立验收。
 
 ## 11. 方案比较
 
@@ -343,27 +360,26 @@ owner-death 恢复可能重置数据位置或修复消费者表。恢复完成�
 
 **选择方案 B。** 它是能明显改善结构、同时保持当前正确性证明和行为边界的最小方案。方案 A 可作为第一小步，但不是最终结构；方案 C 留给独立 ADR 和独立验证周期。
 
-## 12. 目标结构
+## 12. 已落地结构
 
-重构后仍保留显式 RX/TX 循环，不引入隐藏控制流的通用 callback 框架。
+当前保留显式 RX/TX 循环，不引入隐藏控制流的通用 callback 框架。
 
 ### 12.1 Predicate 层
 
 职责：只回答“现在是否满足条件”，并明确读取发生在哪个阶段。
 
-建议保留四个意图明确的内部入口：
+当前阶段明确的入口包括：
 
 ```c
 size_t __ufifo_rx_data_len_fast(...);
-size_t __ufifo_rx_data_len_after_arm(...);
+size_t __ufifo_rx_data_len_for_wait(...);
 size_t __ufifo_tx_available_fast(...);
 size_t __ufifo_tx_available_after_arm(...);
 ```
 
-- `fast` 允许使用 acquire，服务于不睡眠的热路径；
-- `after_arm` 必须使用协议要求的 SC 读取；
-- RX 保留记录长度；`for_wait` 保留等待循环首次检查的 SC；shared 刷新/回收仍属于策略层；
-- 函数名直接暴露阶段，避免调用者随意复用弱版本。
+- 非阻塞 RX 和 TX 的 `fast` 查询使用 acquire。登记后禁止用它们替代强复查。
+- RX 在循环首和登记后都调用 `__ufifo_rx_data_len_for_wait`，每次重新用 SC 读取 `in`。登记后复查只决定是否睡眠，循环首决定返回的记录长度。记录钩子可能被多次调用。
+- TX 登记后使用 `__ufifo_tx_available_after_arm` 做 SC 复查。SHARED 的刷新和回收仍由等待策略层负责。
 
 ### 12.2 Wait-word primitive 层
 
@@ -407,13 +423,13 @@ RX 和 TX 分开实现。共享代码只限 deadline、锁交接和 futex primit
 | W5 | futex wait 使用 arm 返回的精确 epoch 作为 expected value |
 | W6 | 所有正常 wake、EAGAIN 和虚假返回都回到谓词循环 |
 | W7 | 一个公开超时操作只使用一个绝对 deadline |
-| W8 | shared TX 只有有效最小 `out` 前移才表示全局空间增加 |
+| W8 | shared 正常消费只有有效最小 `out` 前移才释放全局空间；reset 单独处理 |
 | W9 | reset、close、回收和 owner-death 恢复必须纳入 publisher 审计 |
 | W10 | LOCK_NONE 与有锁模式使用同一等待正确性协议 |
 | W11 | 进程死亡本身不被描述为可靠 wake 事件 |
 | W12 | 快路径可以较弱，但一旦 arm，不能调用 fast predicate 代替强重查 |
 
-## 14. 小步重构计划
+## 14. 原小步重构计划（历史路线）
 
 ### Phase 0：文档和基线
 
@@ -443,7 +459,7 @@ RX 和 TX 分开实现。共享代码只限 deadline、锁交接和 futex primit
 
 ### 15.1 功能和回归
 
-至少覆盖：非阻塞 put/get 的 success 和错误路径；blocking/timed RX/TX；arm 后谓词已成立；`EAGAIN`、虚假 wake、`EINTR`、timeout；初次加锁和 wake 后重加锁计入 timeout；sole/shared 和三种 lock；reset 和所有 TX publisher；robust owner-death 恢复。producer role 的权限测试随 role 独立提交。
+至少覆盖：非阻塞 put/get 的 success 和错误路径；blocking/timed RX/TX；arm 后谓词已成立；`EAGAIN`、虚假 wake、`EINTR`、timeout；初次加锁和 wake 后重加锁计入 timeout；sole/shared 和三种 lock；producer role 的 put/reset/禁止消费；所有 TX publisher；robust owner-death 恢复。
 
 并发测试必须有有界 deadline，并保证失败路径仍能 join/reap，不能用测试本身的永久挂起来证明“没有 lost-wakeup”。
 
@@ -487,14 +503,14 @@ RX 和 TX 分开实现。共享代码只限 deadline、锁交接和 futex primit
 - [ ] 是否弱化了 A/R/P/F/N 中任一步的内存序？
 - [ ] 是否新增了可能让谓词从 false 变 true 的 publisher？
 - [ ] 所有 publisher 是否在状态发布之后 notify？
-- [ ] `FUTEX_WAIT` expected epoch 是否仍来自本次 arm？
-- [ ] timeout 是否仍覆盖整个操作并复用同一 deadline？
+- [ ] `FUTEX_WAIT_BITSET` expected epoch 是否仍来自本次 arm？
+- [ ] data-lock/futex/relock 是否仍复用同一 deadline，且未夸大总耗时保证？
 - [ ] LOCK_NONE、sole/shared、thread/process 是否都被考虑？
 - [ ] 失败测试是否有界并可靠清理线程/子进程？
 - [ ] 正确性证据和 benchmark 结果是否分开陈述？
 
 ## 18. 与已有文档的关系
 
-`ufifo-v2-blocking-epoll-design.md` 保留历史方案和 epoll/io_uring 方向；`ufifo-v2-blocking-epoll-validation.md` 保留实验记录；`ufifo-v2-single-shm-lifetime.md` 定义生命周期边界；本文只解释当前 futex 协议。
+[文档索引](README.md)区分当前契约、历史实验和未实现的 epoll/io_uring 提案；[生命周期](ufifo-v2-single-shm-lifetime.md)定义单 SHM/OFD 边界，本文解释当前 futex 协议。
 
 如果本文与历史提案在“当前实现是什么”上冲突，以当前源码和本文列出的 W1-W12 为审查起点；历史提案中的未来能力不应被误认为已经实现。
