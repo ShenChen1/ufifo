@@ -35,6 +35,9 @@ extern "C" {
  *   @c p2 is the second segment (from buffer start, length = total - n1).
  * If the record doesn't wrap, n1 >= record size and p2 is unused.
  * @c arg (put/get hooks) is the user buffer passed to ufifo_put / ufifo_get.
+ * recget returns the number of serialized bytes consumed. With recsize,
+ * the counts must match. A zero or invalid count fails with -EIO without
+ * advancing the cursor. The callback must respect the output buffer size.
  * @{
  */
 typedef size_t (*ufifo_recsize_hook_t)(uint8_t *p1, size_t n1, uint8_t *p2);

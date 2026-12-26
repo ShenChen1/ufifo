@@ -406,3 +406,28 @@ TEST_F(UfifoApiTest, PutOversized)
 
     ufifo_destroy(fifo);
 }
+
+TEST_F(UfifoApiTest, LogHandlerCanBeRestored)
+{
+    const auto name = GenerateName("log");
+    UfifoTestAdapter queue(DataFormat::BYTESTREAM, DataMode::SOLE, UFIFO_LOCK_NONE, name);
+    ASSERT_EQ(0, queue.Create(8));
+    auto *fifo = queue.GetMainHandle();
+    std::string output;
+    ufifo_set_log_handler([](void *context, const char *format, va_list args) {
+        char line[256];
+        if (vsnprintf(line, sizeof(line), format, args) > 0)
+            static_cast<std::string *>(context)->append(line);
+    }, &output);
+    EXPECT_EQ(-EINVAL, ufifo_dump(nullptr));
+    EXPECT_TRUE(output.empty());
+    EXPECT_EQ(0, ufifo_dump(fifo));
+    ufifo_set_log_handler(nullptr, nullptr);
+    EXPECT_NE(std::string::npos, output.find(name));
+    const auto saved = output;
+    testing::internal::CaptureStdout();
+    EXPECT_EQ(0, ufifo_dump(fifo));
+    const auto standard = testing::internal::GetCapturedStdout();
+    EXPECT_NE(std::string::npos, standard.find(name));
+    EXPECT_EQ(saved, output);
+}

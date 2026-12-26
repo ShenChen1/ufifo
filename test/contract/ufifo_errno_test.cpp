@@ -276,6 +276,33 @@ TEST_F(UfifoErrnoTest, BufferTooSmall)
     EXPECT_EQ(ENOBUFS, errno);
 }
 
-// =============================================================================
-// Fault Injection Tests
-// =============================================================================
+TEST_F(UfifoErrnoTest, InvalidReadCountsPreserveRecord)
+{
+    char data[] = "abc";
+    constexpr size_t kLength = sizeof(data);
+    fifo->hook.recsize = [](uint8_t *, size_t, uint8_t *) { return kLength; };
+    fifo->hook.recget = [](uint8_t *, size_t, uint8_t *, void *arg) { return *static_cast<size_t *>(arg); };
+    ASSERT_EQ(kLength, ufifo_put(fifo, data, kLength));
+    for (size_t count : { kLength - 1, kLength + 1, SIZE_MAX }) {
+        SCOPED_TRACE(count);
+        EXPECT_EQ(-EIO, ufifo_peek(fifo, &count, sizeof(count)));
+        EXPECT_EQ(EIO, errno);
+        EXPECT_EQ(-EIO, ufifo_peek_block(fifo, &count, sizeof(count)));
+        EXPECT_EQ(-EIO, ufifo_peek_timeout(fifo, &count, sizeof(count), 0));
+        EXPECT_EQ(-EIO, ufifo_get(fifo, &count, sizeof(count)));
+        EXPECT_EQ(EIO, errno);
+        ASSERT_EQ(kLength, ufifo_len(fifo));
+        EXPECT_EQ(-EIO, ufifo_get_block(fifo, &count, sizeof(count)));
+        EXPECT_EQ(-EIO, ufifo_get_timeout(fifo, &count, sizeof(count), 0));
+        ASSERT_EQ(kLength, ufifo_len(fifo));
+    }
+    fifo->hook.recsize = nullptr;
+    size_t count = kLength + 1;
+    EXPECT_EQ(-EIO, ufifo_get(fifo, &count, sizeof(count)));
+    count = kLength;
+    EXPECT_EQ(-EIO, ufifo_get(fifo, &count, kLength - 1));
+    fifo->hook.recget = nullptr;
+    char output[kLength]{};
+    ASSERT_EQ(kLength, ufifo_get(fifo, output, sizeof(output)));
+    EXPECT_EQ(0, memcmp(data, output, kLength));
+}

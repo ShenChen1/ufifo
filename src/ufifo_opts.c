@@ -54,6 +54,17 @@ static size_t __ufifo_peek_tag(ufifo_t *handle, size_t offset)
     return ret;
 }
 
+static size_t __ufifo_read_hook(ufifo_t *handle, size_t out, void *buf, size_t limit)
+{
+    const size_t offset = handle->kfifo.mask & out;
+    const size_t tail = handle->kfifo.mask - offset + 1;
+    const size_t available = ufifo_atomic_load_acquire(handle->kfifo.in) - out;
+    const size_t count = handle->hook.recget(handle->shm_mem + offset, tail, handle->shm_mem, buf);
+    if (count > limit || count > available || (handle->hook.recsize && count != limit))
+        return 0;
+    return count;
+}
+
 static inline int __ufifo_finish_data_operation(ufifo_t *handle, const ufifo_wait_result_t *result, int ret)
 {
     if (!result->data_lock_held)
@@ -208,8 +219,7 @@ __ufifo_get(ufifo_t *handle, void *buf, size_t size, ufifo_wait_type_e wait_type
     size_t old_out = ufifo_atomic_load_relaxed(handle->kfifo.out);
     if (unlikely(handle->hook.recget)) {
         size_t out = old_out;
-        len = handle->kfifo.mask & out;
-        len = handle->hook.recget(handle->shm_mem + len, handle->kfifo.mask - len + 1, handle->shm_mem, buf);
+        len = __ufifo_read_hook(handle, out, buf, size);
         if (len == 0) {
             errno = EIO;
             ret = -EIO;
@@ -288,8 +298,7 @@ __ufifo_peek(ufifo_t *handle, void *buf, size_t size, ufifo_wait_type_e wait_typ
 
     if (unlikely(handle->hook.recget)) {
         size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
-        len = handle->kfifo.mask & out;
-        len = handle->hook.recget(handle->shm_mem + len, handle->kfifo.mask - len + 1, handle->shm_mem, buf);
+        len = __ufifo_read_hook(handle, out, buf, size);
         if (len == 0) {
             errno = EIO;
             ret = -EIO;

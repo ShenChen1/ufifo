@@ -108,6 +108,26 @@ TEST_F(UfifoRoleTest, ConsumerRoleRejectsWriteOperations)
     EXPECT_EQ(0, ufifo_destroy(producer));
 }
 
+TEST_F(UfifoRoleTest, ProducerRejectsWaitAndSeekWithoutConsuming)
+{
+    UfifoTestAdapter queue(DataFormat::BYTESTREAM, DataMode::SOLE, UFIFO_LOCK_NONE, GenerateName("producer_read"));
+    ASSERT_EQ(0, queue.Create(8, 1, UFIFO_ROLE_PRODUCER));
+    auto *writer = queue.GetMainHandle();
+    char value = 'a';
+    ASSERT_EQ(1, ufifo_put(writer, &value, 1));
+    char output = 0;
+    EXPECT_EQ(-EPERM, ufifo_get_block(writer, &output, 1));
+    EXPECT_EQ(EPERM, errno);
+    EXPECT_EQ(-EPERM, ufifo_get_timeout(writer, &output, 1, 0));
+    EXPECT_EQ(-EPERM, ufifo_peek_block(writer, &output, 1));
+    EXPECT_EQ(-EPERM, ufifo_peek_timeout(writer, &output, 1, 0));
+    EXPECT_EQ(-EPERM, ufifo_oldest(writer, 1));
+    EXPECT_EQ(-EPERM, ufifo_newest(writer, 1));
+    EXPECT_EQ(EPERM, errno);
+    EXPECT_EQ(0, output);
+    EXPECT_EQ(1, ufifo_len(writer));
+}
+
 TEST_F(UfifoRoleTest, SharedProducerDoesNotSelfBlock)
 {
     ufifo_init_t init = {};
