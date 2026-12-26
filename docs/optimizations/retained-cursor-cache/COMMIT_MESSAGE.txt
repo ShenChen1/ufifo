@@ -1,0 +1,9 @@
+docs: preserve the validated cursor-cache patch and evidence
+
+Archive the minimal SOLE/NONE cursor-cache implementation and its tests
+without enabling it in dev. Keep the tested baseline prerequisites separate
+so the exact candidate can be replayed from commit 870ce61.
+
+Include source checksums, all performance results and regressions, ABI20
+requirements, historical sanitizer limits, and fresh Release replay results.
+Do not include rejected optimization variants or claim a general SHARED win.

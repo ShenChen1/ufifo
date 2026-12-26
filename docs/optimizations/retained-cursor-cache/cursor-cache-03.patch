@@ -1,0 +1,487 @@
+diff --git a/test/support/ufifo_test_runtime_test.cpp b/test/support/ufifo_test_runtime_test.cpp
+--- a/test/support/ufifo_test_runtime_test.cpp
++++ b/test/support/ufifo_test_runtime_test.cpp
+@@ -92,7 +92,7 @@
+ 
+ TEST(UfifoTestRuntimeTest, WaitWordArmObservesPublishedArm)
+ {
+-    ufifo_atomic_uint32_t word = 0;
++    ufifo_atomic_uint64_t word = 0;
+     std::thread participant([&] { __ufifo_wait_arm(&word); });
+     const bool armed = WaitForWaitWordArm(&word);
+     participant.join();
+@@ -103,7 +103,7 @@
+ 
+ TEST(UfifoTestRuntimeTest, WaitWordArmHasBoundedTimeout)
+ {
+-    ufifo_atomic_uint32_t word = 0;
++    ufifo_atomic_uint64_t word = 0;
+     EXPECT_FALSE(WaitForWaitWordArm(&word, std::chrono::milliseconds(0)));
+     EXPECT_EQ(0U, ufifo_atomic_load_acquire(&word));
+ }
+diff --git a/test/support/ufifo_test_support.cpp b/test/support/ufifo_test_support.cpp
+--- a/test/support/ufifo_test_support.cpp
++++ b/test/support/ufifo_test_support.cpp
+@@ -6,7 +6,7 @@
+     return std::string(prefix) + "_" + std::to_string(counter++) + "_" + std::to_string(getpid());
+ }
+ 
+-bool WaitForWaitWordArm(const ufifo_atomic_uint32_t *wait_word, std::chrono::milliseconds timeout)
++bool WaitForWaitWordArm(const ufifo_atomic_uint64_t *wait_word, std::chrono::milliseconds timeout)
+ {
+     constexpr uint32_t kArmedBit = 1U;
+     TestDeadline deadline(timeout);
+diff --git a/test/support/ufifo_test_support.hpp b/test/support/ufifo_test_support.hpp
+--- a/test/support/ufifo_test_support.hpp
++++ b/test/support/ufifo_test_support.hpp
+@@ -31,7 +31,7 @@
+ 
+ std::string GenerateName(const char *prefix);
+ std::string PrintParam(const testing::TestParamInfo<TestParam> &info);
+-bool WaitForWaitWordArm(const ufifo_atomic_uint32_t *wait_word,
++bool WaitForWaitWordArm(const ufifo_atomic_uint64_t *wait_word,
+                         std::chrono::milliseconds timeout = std::chrono::seconds(1));
+ 
+ extern const TestParam ALL_COMBINATIONS[18];
+diff --git a/test/wait/ufifo_block_cache_test.cpp b/test/wait/ufifo_block_cache_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/test/wait/ufifo_block_cache_test.cpp
+@@ -0,0 +1,268 @@
++#include <array>
++#include <gtest/gtest.h>
++#include <new>
++
++extern "C" {
++#include "ufifo_internal.h"
++uint32_t __real___ufifo_wait_arm(ufifo_atomic_uint64_t *word);
++}
++
++namespace {
++constexpr size_t kCapacity = 8;
++constexpr uint32_t kOtherOwner = 7;
++enum class Direction { Read, Write };
++
++struct WaitProbe {
++    ufifo_t *handle = nullptr;
++    bool read = false;
++    bool publish_after_arm = false;
++    int wait_error = 0;
++    size_t arms = 0;
++    size_t waits = 0;
++
++    void PublishReady()
++    {
++        auto *publish_word = read ? __ufifo_tx_wait_word(handle) : __ufifo_rx_wait_word(handle);
++        const uint32_t epoch = (uint32_t)ufifo_atomic_load_acquire(publish_word);
++        ufifo_atomic_store_release(publish_word, (uint64_t(kOtherOwner) << 32) | epoch);
++        if (read) {
++            static_cast<unsigned char *>(handle->shm_mem)[0] = 0x42;
++            ufifo_atomic_store_release(handle->kfifo.in, 1);
++        } else {
++            ufifo_atomic_store_release(handle->kfifo.out, 1);
++        }
++    }
++};
++
++// These bounded doubles are confined to the single-threaded test executable.
++WaitProbe *current_probe = nullptr;
++
++class UfifoBlockCacheTest : public ::testing::TestWithParam<Direction> {
++  protected:
++    void SetUp() override
++    {
++        ctrl_ = new (storage_.data()) ufifo_ctrl_t{};
++        new (&ctrl_->users[0]) ufifo_sub_ctrl_t{};
++        ctrl_->max_users = 1;
++        ASSERT_EQ(0, __ufifo_process_identity_init());
++        fifo_.magic = UFIFO_MAGIC;
++        fifo_.owner_pid = __ufifo_process_pid();
++        fifo_.registered = true;
++        fifo_.ctrl = ctrl_;
++        fifo_.shm_mem = data_.data();
++        fifo_.kfifo = { &ctrl_->in, &ctrl_->users[0].out, kCapacity - 1 };
++        __ufifo_cache_configure(&fifo_);
++        ASSERT_TRUE(fifo_.cache_enabled);
++        probe_.handle = &fifo_;
++        probe_.read = GetParam() == Direction::Read;
++        current_probe = &probe_;
++        output_.fill(0xa5);
++    }
++
++    void TearDown() override
++    {
++        current_probe = nullptr;
++        ctrl_->users[0].~ufifo_sub_ctrl_t();
++        ctrl_->~ufifo_ctrl_t();
++    }
++
++    ssize_t Run(size_t size = 1)
++    {
++        return probe_.read ? ufifo_get_block(&fifo_, output_.data(), size)
++                           : ufifo_put_block(&fifo_, input_.data(), size);
++    }
++
++    void Prepare(bool ready)
++    {
++        const size_t in = probe_.read ? (ready ? 1 : 0) : (ready ? 0 : kCapacity);
++        data_[0] = 0x42;
++        ufifo_atomic_store_release(fifo_.kfifo.in, in);
++    }
++
++    ufifo_atomic_uint64_t *PublishWord()
++    {
++        return probe_.read ? __ufifo_tx_wait_word(&fifo_) : __ufifo_rx_wait_word(&fifo_);
++    }
++
++    uint32_t Owner()
++    {
++        return (uint32_t)(ufifo_atomic_load_acquire(PublishWord()) >> 32);
++    }
++
++    ufifo_cursor_cache_t &Cache()
++    {
++        return probe_.read ? fifo_.read_cache : fifo_.write_cache;
++    }
++
++    alignas(ufifo_ctrl_t) std::array<unsigned char, sizeof(ufifo_ctrl_t) + sizeof(ufifo_sub_ctrl_t)> storage_{};
++    ufifo_ctrl_t *ctrl_ = nullptr;
++    ufifo_t fifo_{};
++    WaitProbe probe_{};
++    std::array<unsigned char, kCapacity> data_{};
++    std::array<unsigned char, kCapacity> input_{0x42};
++    std::array<unsigned char, kCapacity> output_{};
++};
++
++TEST_P(UfifoBlockCacheTest, ReadyUsesOwnerWithoutArming)
++{
++    Prepare(true);
++    ASSERT_EQ(1, Run());
++    EXPECT_EQ(fifo_.cache_owner, Owner());
++    EXPECT_TRUE(Cache().valid);
++    EXPECT_EQ(1U, Cache().own);
++    EXPECT_EQ(0U, probe_.arms);
++    EXPECT_EQ(0U, probe_.waits);
++    EXPECT_EQ(0x42, probe_.read ? output_[0] : data_[0]);
++}
++
++TEST_P(UfifoBlockCacheTest, ExistingOwnerIsReplacedAndCursorReloaded)
++{
++    Prepare(true);
++    ufifo_atomic_store_release(PublishWord(), uint64_t(kOtherOwner) << 32);
++    Cache().valid = true;
++    Cache().own = 100;
++    Cache().peer = 100;
++    ASSERT_EQ(1, Run());
++    EXPECT_EQ(fifo_.cache_owner, Owner());
++    EXPECT_EQ(1U, Cache().own);
++    EXPECT_EQ(0x42, probe_.read ? output_[0] : data_[0]);
++}
++
++TEST_P(UfifoBlockCacheTest, EmptyOrFullInterruptionPreservesPayload)
++{
++    Prepare(false);
++    probe_.wait_error = -EINTR;
++    const auto before = data_;
++    EXPECT_EQ(-EINTR, Run());
++    EXPECT_EQ(EINTR, errno);
++    EXPECT_EQ(before, data_);
++    EXPECT_EQ(0xa5, output_[0]);
++    EXPECT_EQ(1U, probe_.arms);
++    EXPECT_EQ(1U, probe_.waits);
++}
++
++TEST_P(UfifoBlockCacheTest, PublicationAfterArmStillSkipsFutex)
++{
++    Prepare(false);
++    probe_.publish_after_arm = true;
++    ASSERT_EQ(1, Run());
++    EXPECT_EQ(1U, probe_.arms);
++    EXPECT_EQ(0U, probe_.waits);
++    EXPECT_EQ(0U, Owner());
++}
++
++TEST_P(UfifoBlockCacheTest, OwnerInstalledDuringWaitIsRevokedBeforeCopy)
++{
++    Prepare(false);
++    ASSERT_EQ(1, Run());
++    EXPECT_EQ(1U, probe_.arms);
++    EXPECT_EQ(1U, probe_.waits);
++    EXPECT_EQ(0U, Owner());
++    EXPECT_EQ(0x42, probe_.read ? output_[0] : data_[0]);
++    EXPECT_EQ(0xa5, output_[1]);
++}
++
++TEST_P(UfifoBlockCacheTest, PermissionPrecedesOversizeOrWait)
++{
++    Prepare(false);
++    fifo_.role_type = probe_.read ? UFIFO_ROLE_PRODUCER : UFIFO_ROLE_CONSUMER;
++    EXPECT_EQ(-EPERM, Run(kCapacity + 1));
++    EXPECT_EQ(EPERM, errno);
++    EXPECT_EQ(0U, probe_.arms);
++    EXPECT_EQ(0U, Owner());
++}
++
++TEST_P(UfifoBlockCacheTest, NextBlockReclaimsAfterSlowPublication)
++{
++    Prepare(false);
++    ASSERT_EQ(1, Run());
++    ASSERT_EQ(0U, Owner());
++    if (probe_.read) {
++        data_[1] = 0x43;
++        ufifo_atomic_store_release(fifo_.kfifo.in, 2);
++    } else {
++        input_[0] = 0x43;
++        ufifo_atomic_store_release(fifo_.kfifo.out, 2);
++    }
++    ASSERT_EQ(1, Run());
++    EXPECT_EQ(fifo_.cache_owner, Owner());
++    EXPECT_EQ(probe_.read ? 2U : kCapacity + 2, Cache().own);
++    EXPECT_EQ(0x43, probe_.read ? output_[0] : data_[1]);
++}
++
++TEST_P(UfifoBlockCacheTest, InvalidAndForeignHandlesNeverTouchWaitState)
++{
++    EXPECT_EQ(-EINVAL, probe_.read ? ufifo_get_block(nullptr, nullptr, 1)
++                                  : ufifo_put_block(nullptr, nullptr, 1));
++    EXPECT_EQ(EINVAL, errno);
++    fifo_.owner_pid = 0;
++    EXPECT_EQ(-ECHILD, Run());
++    EXPECT_EQ(ECHILD, errno);
++    EXPECT_EQ(0U, probe_.arms);
++    EXPECT_EQ(0U, Owner());
++}
++
++TEST_P(UfifoBlockCacheTest, ZeroLengthEmptyReadStillWaits)
++{
++    Prepare(false);
++    probe_.wait_error = -EINTR;
++    EXPECT_EQ(probe_.read ? -EINTR : 0, Run(0));
++    EXPECT_EQ(probe_.read ? 1U : 0U, probe_.arms);
++    EXPECT_EQ(probe_.read ? 1U : 0U, probe_.waits);
++    EXPECT_EQ(0xa5, output_[0]);
++}
++
++TEST_P(UfifoBlockCacheTest, ZeroLengthReadyDoesNotTransferPayload)
++{
++    Prepare(true);
++    const auto before = data_;
++    EXPECT_EQ(0, Run(0));
++    EXPECT_EQ(before, data_);
++    EXPECT_EQ(0xa5, output_[0]);
++    EXPECT_EQ(0U, ufifo_atomic_load_acquire(fifo_.kfifo.out));
++    EXPECT_EQ(0U, probe_.arms);
++}
++
++TEST_P(UfifoBlockCacheTest, ShortReadOrOversizeWriteRetainsContract)
++{
++    Prepare(true);
++    if (probe_.read) {
++        EXPECT_EQ(1, Run(kCapacity));
++        EXPECT_EQ(0x42, output_[0]);
++        EXPECT_EQ(0xa5, output_[1]);
++    } else {
++        EXPECT_EQ(-EMSGSIZE, Run(kCapacity + 1));
++        EXPECT_EQ(EMSGSIZE, errno);
++        EXPECT_EQ(0U, ufifo_atomic_load_acquire(fifo_.kfifo.in));
++    }
++    EXPECT_EQ(0U, probe_.arms);
++}
++
++INSTANTIATE_TEST_SUITE_P(Directions, UfifoBlockCacheTest,
++                        ::testing::Values(Direction::Read, Direction::Write));
++} // namespace
++
++extern "C" uint32_t __wrap___ufifo_wait_arm(ufifo_atomic_uint64_t *word)
++{
++    auto &probe = *current_probe;
++    ++probe.arms;
++    const uint32_t expected = __real___ufifo_wait_arm(word);
++    if (probe.publish_after_arm)
++        probe.PublishReady();
++    return expected;
++}
++
++extern "C" int __wrap___ufifo_futex_wait(ufifo_atomic_uint64_t *word, uint32_t expected, const timespec *deadline)
++{
++    auto &probe = *current_probe;
++    EXPECT_EQ(nullptr, deadline);
++    EXPECT_EQ(expected, (uint32_t)ufifo_atomic_load_acquire(word));
++    if (++probe.waits > 1) {
++        ADD_FAILURE() << "Block cache probe exceeded its bounded wait script";
++        return -ETIMEDOUT;
++    }
++    if (probe.wait_error)
++        return probe.wait_error;
++    probe.PublishReady();
++    return 0;
++}
+diff --git a/test/wait/ufifo_predicate_test.cpp b/test/wait/ufifo_predicate_test.cpp
+--- a/test/wait/ufifo_predicate_test.cpp
++++ b/test/wait/ufifo_predicate_test.cpp
+@@ -72,6 +72,7 @@
+ TEST_P(UfifoPredicateTest, RecordLengthAndSmallBufferFailureArePreserved)
+ {
+     fifo_->hook.recsize = RecordLength;
++    fifo_->cache_enabled = false;
+     char record[12] = { 12 };
+     ASSERT_EQ(static_cast<ssize_t>(sizeof(record)), ufifo_put(fifo_, record, sizeof(record)));
+     EXPECT_EQ(sizeof(record), __ufifo_rx_data_len_fast(fifo_));
+diff --git a/test/wait/ufifo_wait_integration_test.cpp b/test/wait/ufifo_wait_integration_test.cpp
+--- a/test/wait/ufifo_wait_integration_test.cpp
++++ b/test/wait/ufifo_wait_integration_test.cpp
+@@ -412,7 +412,7 @@
+         result = ufifo_get_timeout(fifo, &output, sizeof(output), 40);
+         elapsed_ms = ElapsedMilliseconds(start, std::chrono::steady_clock::now());
+     });
+-    ufifo_atomic_uint32_t *wait_word = __ufifo_rx_wait_word(fifo);
++    ufifo_atomic_uint64_t *wait_word = __ufifo_rx_wait_word(fifo);
+     const bool armed = WaitForWaitWordArm(wait_word);
+     int lock_result = EINVAL;
+     int unlock_result = EINVAL;
+diff --git a/test/wait/ufifo_wait_protocol_test.cpp b/test/wait/ufifo_wait_protocol_test.cpp
+--- a/test/wait/ufifo_wait_protocol_test.cpp
++++ b/test/wait/ufifo_wait_protocol_test.cpp
+@@ -7,7 +7,7 @@
+ 
+ extern "C" {
+ #include "ufifo_internal.h"
+-uint32_t __real___ufifo_wait_arm(ufifo_atomic_uint32_t *word);
++uint32_t __real___ufifo_wait_arm(ufifo_atomic_uint64_t *word);
+ }
+ 
+ namespace {
+@@ -21,7 +21,7 @@
+ 
+ struct WaitScript {
+     ufifo_t *handle = nullptr;
+-    ufifo_atomic_uint32_t *word = nullptr;
++    ufifo_atomic_uint64_t *word = nullptr;
+     const timespec *deadline = nullptr;
+     timespec deadline_value = {};
+     bool capture_initial_deadline = false;
+@@ -64,6 +64,7 @@
+         handle_.shm_mem = data_.data();
+         handle_.user_id = 0;
+         handle_.is_shared = std::get<0>(GetParam()) == Direction::SharedTx;
++        handle_.cursor_cache_possible = !handle_.is_shared;
+         handle_.kfifo.in = &ctrl_->in;
+         handle_.kfifo.out = &ctrl_->users[0].out;
+         handle_.kfifo.mask = kCapacity - 1;
+@@ -314,6 +315,21 @@
+         script_.events);
+ }
+ 
++TEST_P(UfifoWaitProtocolTest, OperationInvalidatesOwnerInstalledWhileWaiting)
++{
++    if (handle_.is_shared)
++        GTEST_SKIP() << "SHARED cannot acquire cursor-cache ownership";
++    auto *publish_word = IsRx() ? __ufifo_tx_wait_word(&handle_) : __ufifo_rx_wait_word(&handle_);
++    script_.wait_result = [&] {
++        const uint64_t old = ufifo_atomic_load_acquire(publish_word);
++        ufifo_atomic_store_release(publish_word, (UINT64_C(7) << 32) | (uint32_t)old);
++        PublishReady();
++        return 0;
++    };
++    EXPECT_GT(RunOperation(), 0);
++    EXPECT_EQ(0U, ufifo_atomic_load_acquire(publish_word) >> 32);
++}
++
+ TEST_P(UfifoWaitProtocolTest, SharedRefreshPublishesCapacityBeforeArming)
+ {
+     if (!handle_.is_shared)
+@@ -366,7 +382,7 @@
+ 
+ } // namespace
+ 
+-extern "C" uint32_t __wrap___ufifo_wait_arm(ufifo_atomic_uint32_t *word)
++extern "C" uint32_t __wrap___ufifo_wait_arm(ufifo_atomic_uint64_t *word)
+ {
+     auto &script = *current_script;
+     EXPECT_TRUE(script.lock_held);
+@@ -392,7 +408,7 @@
+     return 0;
+ }
+ 
+-extern "C" int __wrap___ufifo_futex_wait(ufifo_atomic_uint32_t *word, uint32_t expected, const timespec *deadline)
++extern "C" int __wrap___ufifo_futex_wait(ufifo_atomic_uint64_t *word, uint32_t expected, const timespec *deadline)
+ {
+     auto &script = *current_script;
+     EXPECT_EQ(script.word, word);
+diff --git a/test/wait/ufifo_wait_word_test.cpp b/test/wait/ufifo_wait_word_test.cpp
+--- a/test/wait/ufifo_wait_word_test.cpp
++++ b/test/wait/ufifo_wait_word_test.cpp
+@@ -36,7 +36,7 @@
+ 
+ TEST(UfifoWaitWordTest, NotifyOnlyAdvancesArmedEpoch)
+ {
+-    ufifo_atomic_uint32_t wait_word = 0;
++    ufifo_atomic_uint64_t wait_word = 0;
+ 
+     __ufifo_wait_notify(&wait_word);
+     EXPECT_EQ(0u, wait_word);
+@@ -52,7 +52,7 @@
+ 
+ TEST(UfifoWaitWordTest, TimedWaitReportsTimeout)
+ {
+-    ufifo_atomic_uint32_t wait_word = 0;
++    ufifo_atomic_uint64_t wait_word = 0;
+     const uint32_t expected = __ufifo_wait_arm(&wait_word);
+     const timespec deadline = DeadlineAfterMilliseconds(20);
+ 
+@@ -62,8 +62,8 @@
+ 
+ TEST(UfifoWaitWordTest, NotifyWakesProcessSharedWaiter)
+ {
+-    auto *wait_word = static_cast<ufifo_atomic_uint32_t *>(
+-        mmap(nullptr, sizeof(ufifo_atomic_uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
++    auto *wait_word = static_cast<ufifo_atomic_uint64_t *>(
++        mmap(nullptr, sizeof(ufifo_atomic_uint64_t), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+     ASSERT_NE(MAP_FAILED, wait_word);
+     *wait_word = 0;
+ 
+@@ -102,7 +102,7 @@
+ 
+ TEST(UfifoWaitWordTest, MultipleArmsShareOneEpoch)
+ {
+-    ufifo_atomic_uint32_t word = 40;
++    ufifo_atomic_uint64_t word = 40;
+     EXPECT_EQ(41U, __ufifo_wait_arm(&word));
+     EXPECT_EQ(41U, __ufifo_wait_arm(&word));
+     __ufifo_wait_notify(&word);
+@@ -112,7 +112,7 @@
+ 
+ TEST(UfifoWaitWordTest, PublishedEpochPreventsLateSleep)
+ {
+-    ufifo_atomic_uint32_t word = 0;
++    ufifo_atomic_uint64_t word = 0;
+     const uint32_t expected = __ufifo_wait_arm(&word);
+     __ufifo_wait_notify(&word);
+     const timespec expired = {};
+@@ -121,7 +121,7 @@
+ 
+ TEST(UfifoWaitWordTest, EpochWrapsAndStillRejectsOldExpectedValue)
+ {
+-    ufifo_atomic_uint32_t word = UINT32_MAX - 1U;
++    ufifo_atomic_uint64_t word = UINT32_MAX - 1U;
+     const uint32_t expected = __ufifo_wait_arm(&word);
+     EXPECT_EQ(UINT32_MAX, expected);
+     __ufifo_wait_notify(&word);
+@@ -133,7 +133,7 @@
+ 
+ TEST(UfifoWaitWordTest, InvalidDeadlineReportsSpecificError)
+ {
+-    ufifo_atomic_uint32_t word = 0;
++    ufifo_atomic_uint64_t word = 0;
+     const uint32_t expected = __ufifo_wait_arm(&word);
+     const timespec invalid = { 0, 1000000000L };
+     EXPECT_EQ(-EINVAL, __ufifo_futex_wait(&word, expected, &invalid));
+@@ -154,7 +154,7 @@
+         sigemptyset(&action.sa_mask);
+         if (sigaction(SIGUSR1, &action, nullptr) != 0)
+             _exit(EXIT_FAILURE);
+-        ufifo_atomic_uint32_t word = 0;
++        ufifo_atomic_uint64_t word = 0;
+         const uint32_t expected = __ufifo_wait_arm(&word);
+         const timespec deadline = DeadlineAfterMilliseconds(2000);
+         if (ready.WriteByte('R') != 0)

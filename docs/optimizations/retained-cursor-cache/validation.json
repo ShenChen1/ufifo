@@ -1,0 +1,114 @@
+{
+  "prepared_on": "2026-10-31",
+  "archive_scope": "independent patch; runtime not enabled in dev",
+  "historical_20261028": {
+    "functional": {
+      "control": {
+        "total": 766,
+        "passed": 696,
+        "skipped": 70,
+        "failed": [],
+        "returncode": 0,
+        "seconds": 9.888458967208862
+      },
+      "candidate": {
+        "total": 848,
+        "passed": 776,
+        "skipped": 72,
+        "failed": [],
+        "returncode": 0,
+        "seconds": 10.388739347457886
+      },
+      "asan": {
+        "total": 848,
+        "passed": 776,
+        "skipped": 72,
+        "failed": [],
+        "returncode": 0,
+        "seconds": 46.0834641456604
+      },
+      "tsan": {
+        "total": 848,
+        "passed": 776,
+        "skipped": 72,
+        "failed": [],
+        "returncode": 0,
+        "seconds": 67.3306188583374
+      }
+    },
+    "coverage": {
+      "retained_control_tests": 766,
+      "added_tests": 82,
+      "retained_control_skips": 70,
+      "added_skips": 2,
+      "candidate_sanitizer_lists_and_skips_equal": true
+    },
+    "libraries": {
+      "control": {
+        "dso_sha256": "e2936716110db4b738dc27d1b87142733ba916f6058468992d1b805bd048d426",
+        "text_sha256": "a78c52c7c9555e9509c2b34071bf214b83b2a07ea1fcb7b5cdc68bf570a55cc3",
+        "text_bytes": 28176
+      },
+      "candidate": {
+        "dso_sha256": "92c08d9cf0eca8490d369864a462c145692e4e33a49caf4d47956e5822260216",
+        "text_sha256": "3edfef8e987ff6501f61bf2184a1ff33ad96df69544cca5d795c33c402249794",
+        "text_bytes": 29776
+      },
+      "candidate_text_matches_historical_20261017": true,
+      "control_text_matches_retained_dev": true
+    },
+    "asan_detect_leaks": false,
+    "tsan_fence_supported": false,
+    "native_arm_run": false,
+    "big_endian_run": false
+  },
+  "preparation_20261031": {
+    "replay": {
+      "head": "870ce61ef67ccd1435d6ba5b962b4ea447546447",
+      "base_files": 67,
+      "candidate_files": 72,
+      "optimization_files": 28,
+      "patch_sha256": "7e584919fd69da48d58b1b85c33b69436a406ccbe96eb98ff52416d677371c1f",
+      "base_patch_sha256": "0b6590fc418aaf5ee752f0b80af39589bfb9a853fe86cea84b7deae17c2964a5",
+      "clean_head_requires_base": true,
+      "exact_replay": true,
+      "reverse_check": true,
+      "initial_check_note": "First assertion used a nested directory before initializing its isolated Git repository; corrected and verified file hashes."
+    },
+    "initial_release_without_git_head": {
+      "registered": 848,
+      "passed": 776,
+      "skipped": 72,
+      "failed": []
+    },
+    "initial_text_matches_historical": false,
+    "initial_text_sha256": "4b878c78185fad626ea7cca5b33e513a592f3d15410934cd2ebc78b9d2957df2",
+    "build_metadata_note": "Empty isolated repository initially omitted the Git revision macro. Fetched the fixed local HEAD, populated its index without changing sources, then reconfigured, rebuilt and reran all Release tests.",
+    "configure_returncode": 0,
+    "build_returncode": 0,
+    "ctest_returncode": 0,
+    "release_tests": {
+      "registered": 848,
+      "passed": 776,
+      "skipped": 72,
+      "failed": []
+    },
+    "dso_sha256": "5f39c21acde12f0410eb7f2107cb293ed8318f8a53ea867e9a8478412bc4ae33",
+    "text_sha256": "3edfef8e987ff6501f61bf2184a1ff33ad96df69544cca5d795c33c402249794",
+    "text_bytes": 29776,
+    "text_matches_historical_candidate": true,
+    "exported_api_count": 23,
+    "exports_unchanged": true,
+    "junit_sha256": "1cabf9529353883c16a3885c8d86f5cbf7274a55895a73814db653b2e14cbdcc",
+    "sanitizers_rerun": false,
+    "performance_rerun": false,
+    "historical_junit_sets_checked": 4,
+    "performance_comparisons_recomputed": 120,
+    "split_patch_replay": true,
+    "split_replay_files_equal": 72,
+    "optimization_patch_bytes_unchanged": true,
+    "patch_source_whitespace_check": true,
+    "protected_existing_files_unchanged": 810,
+    "all_submission_files_at_most_500_lines": true
+  }
+}

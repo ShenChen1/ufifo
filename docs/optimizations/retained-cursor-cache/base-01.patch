@@ -1,0 +1,480 @@
+diff --git a/cmake/GTest.cmake b/cmake/GTest.cmake
+index c5b67ef..5c75ccf 100644
+--- a/cmake/GTest.cmake
++++ b/cmake/GTest.cmake
+@@ -10,7 +10,7 @@ set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+ set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+ FetchContent_MakeAvailable(googletest)
+ 
+-# Integration tests share one executable; boundary doubles run in an isolated executable.
++# Integration tests share one executable; boundary doubles run in isolated executables.
+ set(UFIFO_CONTRACT_TEST_SOURCES
+     test/contract/ufifo_api_test.cpp
+     test/contract/ufifo_errno_test.cpp
+@@ -18,6 +18,9 @@ set(UFIFO_CONTRACT_TEST_SOURCES
+     test/contract/ufifo_role_test.cpp
+ )
+ set(UFIFO_DATA_TEST_SOURCES
++    test/data/kfifo_copy_test.cpp
++    test/data/ufifo_prechecked_write_test.cpp
++    test/data/ufifo_read_cursor_test.cpp
+     test/data/ufifo_shared_data_regression_test.cpp
+     test/data/ufifo_tag_test.cpp
+ )
+@@ -92,6 +95,25 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+     gtest_discover_tests(ufifo_wait_protocol_test NO_PRETTY_VALUES PROPERTIES TIMEOUT 5)
+ endif()
+ 
++add_executable(ufifo_data_lock_test test/lifecycle/ufifo_data_lock_test.cpp)
++target_link_libraries(ufifo_data_lock_test PRIVATE ufifo_static ${RT_LIBRARY} ${PTHREAD_LIBRARY} GTest::gtest_main)
++target_compile_options(ufifo_data_lock_test PRIVATE -g -O0 -Wall -Werror)
++target_link_options(ufifo_data_lock_test PRIVATE
++    -Wl,--wrap=pthread_mutex_lock
++    -Wl,--wrap=pthread_mutex_clocklock
++    -Wl,--wrap=pthread_mutex_consistent
++    -Wl,--wrap=pthread_mutex_unlock
++    -Wl,--wrap=__ufifo_reset_data_locked
++    -Wl,--wrap=__ufifo_wait_notify
++)
++if(COVERAGE)
++    ufifo_enable_coverage(ufifo_data_lock_test)
++    add_dependencies(coverage ufifo_data_lock_test)
++endif()
++if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
++    gtest_discover_tests(ufifo_data_lock_test PROPERTIES TIMEOUT 5)
++endif()
++
+ # Performance benchmark executable (compiled with -O3 for realistic measurement)
+ add_executable(ufifo_bench
+     test/benchmark/ufifo_bench_main.cpp
+diff --git a/inc/ufifo.h b/inc/ufifo.h
+index 8000fc7..7ee6e37 100644
+--- a/inc/ufifo.h
++++ b/inc/ufifo.h
+@@ -53,7 +53,7 @@ typedef struct {
+ 
+ /** @brief FIFO open mode. */
+ typedef enum {
+-    UFIFO_OPT_ALLOC,  /**< Create new shared-memory FIFO (owner). */
++    UFIFO_OPT_ALLOC,  /**< Create, or attach if already present and force is zero. */
+     UFIFO_OPT_ATTACH, /**< Attach to an existing FIFO (client). */
+     UFIFO_OPT_MAX,
+ } ufifo_opt_e;
+@@ -61,23 +61,23 @@ typedef enum {
+ /** @brief Mutual-exclusion strategy. */
+ typedef enum {
+     UFIFO_LOCK_NONE,    /**< No locking. */
+-    UFIFO_LOCK_THREAD,  /**< Intra-process pthread mutex. */
++    UFIFO_LOCK_THREAD,  /**< Process-shared, non-robust pthread mutex. */
+     UFIFO_LOCK_PROCESS, /**< Inter-process robust shared mutex. */
+     UFIFO_LOCK_MAX,
+ } ufifo_lock_e;
+ 
+ /** @brief Handle operating role. */
+ typedef enum {
+-    UFIFO_ROLE_DUPLEX = 0,   /**< Default: read & write (registers receive slot, backwards-compatible). */
++    UFIFO_ROLE_DUPLEX = 0,   /**< Default for zero-initialized role: read & write, registers receive slot. */
+     UFIFO_ROLE_PRODUCER = 1, /**< Producer: write-only, does NOT register receive slot (safe for SPMC broadcast). */
+-    UFIFO_ROLE_CONSUMER = 2, /**< Consumer: read-only, registers receive slot, rejects writes. */
++    UFIFO_ROLE_CONSUMER = 2, /**< Consumer: registers receive slot, rejects put; management APIs remain allowed. */
+     UFIFO_ROLE_MAX,
+ } ufifo_role_e;
+ 
+ /** @brief Consumer data distribution mode. */
+ typedef enum {
+     UFIFO_DATA_SOLE,   /**< Consumers compete for data (only one gets each item). */
+-    UFIFO_DATA_SHARED, /**< Broadcast — every consumer receives all data. */
++    UFIFO_DATA_SHARED, /**< Broadcast — each consumer starts at the write position when it registers. */
+     UFIFO_DATA_MAX,
+ } ufifo_data_mode_e;
+ 
+@@ -87,7 +87,7 @@ typedef struct {
+     int32_t force;               /**< 1 = recreate if no active handles; 0 = reuse. */
+     ufifo_lock_e lock;           /**< Locking strategy. */
+     ufifo_data_mode_e data_mode; /**< Data distribution mode. */
+-    size_t max_users;            /**< Max concurrent consumers; determines shared user-slot capacity. */
++    size_t max_users;            /**< Max registered consumer/duplex handles, in either data mode. */
+     uint32_t reserved[11];       /**< Reserved for ABI compatibility. */
+ } ufifo_alloc_t;
+ 
+@@ -123,7 +123,7 @@ typedef struct ufifo ufifo_t;
+  *
+  * A handle is valid only in the process that opened it. Handle APIs return
+  * @c -ECHILD for a fork-inherited handle and set @c errno to @c ECHILD. All
+- * failures return a negative errno and also set @c errno to its positive
++ * handle-operation failures return a negative errno and also set @c errno to its positive
+  * value. If a process dies while owning the robust data mutex, the next locker
+  * discards the uncertain contents and returns @c -EOWNERDEAD; later operations
+  * continue normally.
+@@ -134,7 +134,8 @@ typedef struct ufifo ufifo_t;
+  * @param name   Shared-memory name (must be unique and no longer than UFIFO_NAME_MAX bytes).
+  * @param init   Initialization parameters (mode, hooks, alloc config).
+  * @param handle [out] Receives the created FIFO handle on success.
+- * @return 0 on success, negative errno on failure.
++ * @return 0 on success, negative errno on failure. Read the error from the
++ * return value; ufifo_open does not set errno on every failure path.
+  * @retval -ENOENT ATTACH found no object at the requested name.
+  * @retval -EAGAIN ATTACH observed an object being initialized or replaced; the caller may retry.
+  */
+@@ -162,14 +163,17 @@ UFIFO_API int ufifo_destroy(ufifo_t *handle);
+ UFIFO_API ssize_t ufifo_size(ufifo_t *handle);
+ 
+ /**
+- * @brief Reset all read/write pointers.
++ * @brief Reset all read/write pointers, discarding unread data for all consumers.
++ * All roles may reset. With LOCK_NONE, externally exclude concurrent data
++ * copying and cursor updates. This does not erase the underlying data bytes.
+  * @param handle FIFO handle.
+  * @return 0 on success, or a negative errno on failure.
+  */
+ UFIFO_API int ufifo_reset(ufifo_t *handle);
+ 
+ /**
+- * @brief Get bytes of data currently stored.
++ * @brief Get unread bytes relative to this handle's read position.
++ * A SHARED producer uses the cached minimum consumer position, which may lag.
+  * @param handle FIFO handle.
+  * @return Non-negative number of bytes used, or a negative errno on failure.
+  */
+@@ -183,14 +187,14 @@ UFIFO_API ssize_t ufifo_len(ufifo_t *handle);
+ UFIFO_API ssize_t ufifo_skip(ufifo_t *handle);
+ 
+ /**
+- * @brief Get byte-length of the next record.
++ * @brief Get byte-length of the next record, or 0/1 readiness in byte-stream mode.
+  * @param handle FIFO handle.
+  * @return Non-negative record size in bytes, 0 if empty, or a negative errno on failure.
+  */
+ UFIFO_API ssize_t ufifo_peek_len(ufifo_t *handle);
+ 
+ /**
+- * @brief Non-blocking write.
++ * @brief Write without waiting for capacity; configured mutex acquisition may block.
+  * @param handle FIFO handle.
+  * @param buf    Data to write.
+  * @param size   Number of bytes to write.
+@@ -210,7 +214,8 @@ UFIFO_API ssize_t ufifo_put(ufifo_t *handle, void *buf, size_t size);
+ UFIFO_API ssize_t ufifo_put_block(ufifo_t *handle, void *buf, size_t size);
+ 
+ /**
+- * @brief Timed write.
++ * @brief Write with one monotonic deadline for data-lock and futex waits.
++ * Control-lock maintenance, hooks and data copying do not share a hard time bound.
+  * @param handle   FIFO handle.
+  * @param buf      Data to write.
+  * @param size     Number of bytes to write.
+@@ -221,7 +226,7 @@ UFIFO_API ssize_t ufifo_put_block(ufifo_t *handle, void *buf, size_t size);
+ UFIFO_API ssize_t ufifo_put_timeout(ufifo_t *handle, void *buf, size_t size, long millisec);
+ 
+ /**
+- * @brief Non-blocking read.
++ * @brief Read without waiting for data; configured mutex acquisition may block.
+  * @param handle FIFO handle.
+  * @param buf    Buffer to receive data.
+  * @param size   Buffer capacity in bytes.
+@@ -241,7 +246,8 @@ UFIFO_API ssize_t ufifo_get(ufifo_t *handle, void *buf, size_t size);
+ UFIFO_API ssize_t ufifo_get_block(ufifo_t *handle, void *buf, size_t size);
+ 
+ /**
+- * @brief Timed read.
++ * @brief Read with one monotonic deadline for data-lock and futex waits.
++ * Hooks and data copying do not share a hard time bound.
+  * @param handle   FIFO handle.
+  * @param buf      Buffer to receive data.
+  * @param size     Buffer capacity in bytes.
+@@ -252,7 +258,7 @@ UFIFO_API ssize_t ufifo_get_block(ufifo_t *handle, void *buf, size_t size);
+ UFIFO_API ssize_t ufifo_get_timeout(ufifo_t *handle, void *buf, size_t size, long millisec);
+ 
+ /**
+- * @brief Non-blocking peek (read without consuming).
++ * @brief Peek without waiting for data or consuming; configured mutex acquisition may block.
+  * @param handle FIFO handle.
+  * @param buf    Buffer to receive data.
+  * @param size   Buffer capacity in bytes.
+@@ -272,7 +278,8 @@ UFIFO_API ssize_t ufifo_peek(ufifo_t *handle, void *buf, size_t size);
+ UFIFO_API ssize_t ufifo_peek_block(ufifo_t *handle, void *buf, size_t size);
+ 
+ /**
+- * @brief Timed peek (read without consuming).
++ * @brief Peek without consuming, with one deadline for data-lock and futex waits.
++ * Hooks and data copying do not share a hard time bound.
+  * @param handle   FIFO handle.
+  * @param buf      Buffer to receive data.
+  * @param size     Buffer capacity in bytes.
+diff --git a/src/ufifo_wait.c b/src/ufifo_wait.c
+index 2d40578..b43be4c 100644
+--- a/src/ufifo_wait.c
++++ b/src/ufifo_wait.c
+@@ -44,18 +44,24 @@ static int __ufifo_try_reap_dead_readers(ufifo_t *handle)
+     return cleaned;
+ }
+ 
+-static size_t __ufifo_refresh_write_space(ufifo_t *handle, size_t size)
++/* Keep SHARED maintenance out of the ready/SOLE capacity-check path. */
++static __attribute__((noinline)) size_t __ufifo_refresh_shared_write_space(ufifo_t *handle)
+ {
+-    size_t len = __ufifo_tx_available_fast(handle);
+-
+-    if (len >= size || !__ufifo_is_shared(handle))
+-        return len;
+     if (__ufifo_update_cached_min_out(handle))
+         __ufifo_notify_writers(handle);
+     __ufifo_try_reap_dead_readers(handle);
+     return __ufifo_tx_available_fast(handle);
+ }
+ 
++static inline size_t __ufifo_refresh_write_space(ufifo_t *handle, size_t size)
++{
++    const size_t len = __ufifo_tx_available_fast(handle);
++
++    if (len >= size || !__ufifo_is_shared(handle))
++        return len;
++    return __ufifo_refresh_shared_write_space(handle);
++}
++
+ int __ufifo_wait_for_space(
+     ufifo_t *handle,
+     size_t size,
+diff --git a/test/README.md b/test/README.md
+index f8f008b..5f51e69 100644
+--- a/test/README.md
++++ b/test/README.md
+@@ -1,6 +1,6 @@
+ # 测试组织
+ 
+-目录按职责分类，而非运行级别。真实实现测试链接到 `ufifo_test`；等待协议的边界替身测试单独链接到
++目录按职责分类，而非运行级别。当前 API 与实现入口见[文档索引](../docs/README.md)。真实实现测试链接到 `ufifo_test`；等待协议的边界替身测试单独链接到
+ `ufifo_wait_protocol_test`，避免 `--wrap` 替换影响真实集成测试。两者均由 CTest 自动发现。
+ 
+ | 目录 | 职责 |
+@@ -55,9 +55,20 @@ cmake --build build --target ufifo_bench -- -j2
+ ./build/bin/ufifo_bench 1 --repetitions=5
+ ```
+ 
+-The harness uses `steady_clock`, pins every measured thread before opening a start gate, alternates suite order, and
+-reports the median. `Spread` is `(maximum - minimum) / median`; a large value marks a noisy result rather than a
+-precise regression. Use an odd repetition count. `--no-pin` is available only for environments that reject CPU
+-affinity, and `--json` emits the format consumed by CI. `SharedSPSC` counts all three API operations performed per
+-item: one put plus the producer and consumer gets. CI produces all results but applies its regression gate only to the
+-lower-noise single-threaded `PingPong` and `Burst` families.
++基准使用 `steady_clock`，测量线程在同步启动前绑核，交替场景组顺序，报告奇数次重复的中位数。
++`Spread = (maximum - minimum) / median`，高 Spread 表示噪声较大，不能直接解释为稳定回退。
++`--no-pin` 用于无法设置 affinity 的环境，`--json` 输出 workflow 使用的格式。
++当前 `SharedSPSC` 每条计两次 API：producer 的一次 put 与 consumer 的一次 get。
++旧版本计 producer 额外一次 get，共三次；两种结果不能直接比较。
++`Latency` 为 `elapsed / total_ops`，不是端到端消息延迟；`Bandwidth` 累计 put/get 字节。
++[benchmark workflow](../.github/workflows/benchmark.yml) 仅对 PingPong/Burst 应用 30% 告警阈值；
++这是 workflow 配置说明，不表示本轮远端 benchmark 已运行或通过。
++
++## Sanitizer 与证据边界
++
++ASan/UBSan 使用独立构建目录，TSan 不能与 ASan 混用。
++离线配置追加 `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/path/to/googletest`。
++ptrace 环境下关闭 LeakSanitizer 时，构建（含测试自动发现）和测试都需 `ASAN_OPTIONS=detect_leaks=0`。
++GCC TSan fence 警告不会被 `-Werror` 升为错误，但仍应保留；无 race 报告不证明 fence 握手或跨进程协议。
++交叉编译不执行目标测试；QEMU 结果不能作为原生架构验证。历史用例数不作为当前套件数量。
++示例也注册在 CTest，完整运行建议追加 `--timeout 60`；按名称过滤可遗漏参数化实例，应先用 `ctest -N -R ...` 查看清单。
+diff --git a/test/data/kfifo_copy_test.cpp b/test/data/kfifo_copy_test.cpp
+new file mode 100644
+index 0000000..f2dd481
+--- /dev/null
++++ b/test/data/kfifo_copy_test.cpp
+@@ -0,0 +1,198 @@
++#include "kfifo.h"
++#include <algorithm>
++#include <array>
++#include <gtest/gtest.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++constexpr size_t CAPACITY = 8;
++constexpr unsigned char SENTINEL = 0xa5;
++const std::array<unsigned char, CAPACITY> INPUT{0, 1, 2, 3, 4, 5, 6, 7};
++}
++
++TEST(KfifoCopyTest, RoundTripsEveryOffsetAndLengthIncludingIndexWrap)
++{
++    for (const size_t base : {size_t{0}, SIZE_MAX - CAPACITY + 1}) {
++        for (size_t offset = 0; offset < CAPACITY; ++offset) {
++            for (size_t length = 0; length <= CAPACITY; ++length) {
++                SCOPED_TRACE(::testing::Message() << base << '/' << offset << '/' << length);
++                ufifo_atomic_size_t in = base + offset;
++                ufifo_atomic_size_t out = in;
++                const size_t start = in;
++                kfifo_t fifo{&in, &out, CAPACITY - 1};
++                std::array<unsigned char, CAPACITY + 2> ring, output;
++                ring.fill(SENTINEL);
++                output.fill(SENTINEL);
++                ASSERT_EQ(length, kfifo_in(&fifo, ring.data() + 1, INPUT.data(), length));
++                EXPECT_EQ(start + length, ufifo_atomic_load_relaxed(&in));
++                auto expected_ring = std::array<unsigned char, CAPACITY + 2>{};
++                expected_ring.fill(SENTINEL);
++                for (size_t index = 0; index < length; ++index)
++                    expected_ring[1 + ((offset + index) & fifo.mask)] = INPUT[index];
++                EXPECT_EQ(expected_ring, ring);
++                auto expected_output = std::array<unsigned char, CAPACITY + 2>{};
++                expected_output.fill(SENTINEL);
++                for (size_t index = 0; index < length; ++index)
++                    expected_output[index + 1] = INPUT[index];
++                ASSERT_EQ(length, kfifo_out_peek(&fifo, ring.data() + 1, output.data() + 1, length));
++                EXPECT_EQ(expected_output, output);
++                EXPECT_EQ(start, ufifo_atomic_load_relaxed(&out));
++                output.fill(SENTINEL);
++                ASSERT_EQ(length, kfifo_out(&fifo, ring.data() + 1, output.data() + 1, length));
++                EXPECT_EQ(start + length, ufifo_atomic_load_relaxed(&out));
++                EXPECT_EQ(expected_output, output);
++                EXPECT_EQ(CAPACITY, __kfifo_unused(&fifo));
++            }
++        }
++    }
++}
++
++TEST(KfifoCopyTest, WriteClampsToCapacityWithoutOverwritingUnreadBytes)
++{
++    ufifo_atomic_size_t in = 6, out = 2;
++    kfifo_t fifo{&in, &out, CAPACITY - 1};
++    std::array<unsigned char, CAPACITY> ring;
++    ring.fill(SENTINEL);
++    ASSERT_EQ(4U, kfifo_in(&fifo, ring.data(), INPUT.data(), INPUT.size()));
++    EXPECT_EQ(10U, ufifo_atomic_load_relaxed(&in));
++    EXPECT_EQ(2U, ufifo_atomic_load_relaxed(&out));
++    for (size_t index = 2; index < 6; ++index)
++        EXPECT_EQ(SENTINEL, ring[index]);
++    for (size_t index = 0; index < 4; ++index)
++        EXPECT_EQ(INPUT[index], ring[(6 + index) & fifo.mask]);
++    EXPECT_EQ(0U, __kfifo_unused(&fifo));
++    const auto full_ring = ring;
++    EXPECT_EQ(0U, kfifo_in(&fifo, ring.data(), INPUT.data(), 1));
++    EXPECT_EQ(full_ring, ring);
++    EXPECT_EQ(10U, ufifo_atomic_load_relaxed(&in));
++}
++
++TEST(KfifoCopyTest, ReadClampsToPublishedDataAndLeavesOutputTailUntouched)
++{
++    ufifo_atomic_size_t in = 9, out = 6;
++    kfifo_t fifo{&in, &out, CAPACITY - 1};
++    auto ring = INPUT;
++    std::array<unsigned char, CAPACITY> output;
++    output.fill(SENTINEL);
++    ASSERT_EQ(3U, kfifo_out(&fifo, ring.data(), output.data(), output.size()));
++    EXPECT_EQ(9U, ufifo_atomic_load_relaxed(&out));
++    EXPECT_EQ(6U, output[0]);
++    EXPECT_EQ(7U, output[1]);
++    EXPECT_EQ(0U, output[2]);
++    for (size_t index = 3; index < output.size(); ++index)
++        EXPECT_EQ(SENTINEL, output[index]);
++    const auto before_empty_read = output;
++    EXPECT_EQ(0U, kfifo_out(&fifo, ring.data(), output.data(), output.size()));
++    EXPECT_EQ(before_empty_read, output);
++    EXPECT_EQ(9U, ufifo_atomic_load_relaxed(&out));
++}
++
++namespace {
++void CheckRoundTrip(size_t capacity, size_t offset, size_t requested, size_t alignment, size_t base)
++{
++    SCOPED_TRACE(::testing::Message() << capacity << '/' << offset << '/' << requested << '/' << alignment << '/' << base);
++    const size_t copied = std::min(requested, capacity);
++    const size_t start = base + offset;
++    ufifo_atomic_size_t in = start, out = start;
++    kfifo_t fifo{&in, &out, capacity - 1};
++    std::vector<uint8_t> ring(capacity + 2, SENTINEL);
++    std::vector<uint8_t> input(capacity + alignment + 4, SENTINEL);
++    std::vector<uint8_t> output(input.size(), SENTINEL);
++    for (size_t index = 0; index < capacity + 3; ++index)
++        input[alignment + index] = static_cast<uint8_t>(index + 1);
++    auto expected_ring = ring;
++    auto expected_output = output;
++    for (size_t index = 0; index < copied; ++index) {
++        expected_ring[1 + ((offset + index) & fifo.mask)] = input[alignment + index];
++        expected_output[alignment + index] = input[alignment + index];
++    }
++    ASSERT_EQ(copied, kfifo_in(&fifo, ring.data() + 1, input.data() + alignment, requested));
++    EXPECT_EQ(expected_ring, ring);
++    EXPECT_EQ(start + copied, ufifo_atomic_load_relaxed(&in));
++    ASSERT_EQ(copied, kfifo_out_peek(&fifo, ring.data() + 1, output.data() + alignment, requested));
++    EXPECT_EQ(expected_output, output);
++    EXPECT_EQ(start, ufifo_atomic_load_relaxed(&out));
++    output.assign(output.size(), SENTINEL);
++    ASSERT_EQ(copied, kfifo_out(&fifo, ring.data() + 1, output.data() + alignment, requested));
++    EXPECT_EQ(expected_output, output);
++    EXPECT_EQ(start + copied, ufifo_atomic_load_relaxed(&out));
++    EXPECT_EQ(0U, kfifo_out(&fifo, ring.data() + 1, output.data() + alignment, 1));
++    EXPECT_EQ(expected_output, output);
++    EXPECT_EQ(capacity, __kfifo_unused(&fifo));
++}
++
++class KfifoShortCopyTest : public ::testing::TestWithParam<size_t> {};
++
++TEST_P(KfifoShortCopyTest, AllOffsetsLengthsAlignmentsAndIndexWrapRetainGuards)
++{
++    const size_t capacity = GetParam();
++    for (const size_t base : {size_t{0}, SIZE_MAX - capacity + 1}) {
++        for (const size_t alignment : {size_t{1}, size_t{3}}) {
++            for (size_t offset = 0; offset < capacity; ++offset) {
++                for (size_t requested = 0; requested <= capacity + 3; ++requested)
++                    CheckRoundTrip(capacity, offset, requested, alignment, base);
++            }
++        }
++    }
++}
++
++INSTANTIATE_TEST_SUITE_P(Capacities, KfifoShortCopyTest, ::testing::Values(2U, 4U, 8U, 16U, 64U));
++
++// Each buffer ends immediately before an inaccessible page; copying past it must fail.
++class KfifoGuardedCopyTest : public ::testing::Test {
++  protected:
++    void SetUp() override
++    {
++        const long size = sysconf(_SC_PAGESIZE);
++        ASSERT_GT(size, 0);
++        page_size_ = static_cast<size_t>(size);
++        input_ = mmap(nullptr, page_size_ * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        ASSERT_NE(MAP_FAILED, input_);
++        output_ = mmap(nullptr, page_size_ * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        ASSERT_NE(MAP_FAILED, output_);
++        ASSERT_EQ(0, mprotect(static_cast<char *>(input_) + page_size_, page_size_, PROT_NONE));
++        ASSERT_EQ(0, mprotect(static_cast<char *>(output_) + page_size_, page_size_, PROT_NONE));
++    }
++
++    void TearDown() override
++    {
++        if (input_ != MAP_FAILED) {
++            EXPECT_EQ(0, munmap(input_, page_size_ * 2));
++        }
++        if (output_ != MAP_FAILED) {
++            EXPECT_EQ(0, munmap(output_, page_size_ * 2));
++        }
++    }
++
++    size_t page_size_ = 0;
++    void *input_ = MAP_FAILED;
++    void *output_ = MAP_FAILED;
++};
++
++TEST_F(KfifoGuardedCopyTest, ExactShortBuffersDoNotReadOrWriteBeyondTheirEnds)
++{
++    constexpr size_t kCapacity = 16;
++    for (const size_t length : {sizeof(uint32_t), sizeof(uint64_t)}) {
++        for (const size_t offset : {size_t{0}, kCapacity - 1}) {
++            SCOPED_TRACE(::testing::Message() << length << '/' << offset);
++            auto *input = static_cast<uint8_t *>(input_) + page_size_ - length;
++            auto *output = static_cast<uint8_t *>(output_) + page_size_ - length;
++            for (size_t index = 0; index < length; ++index)
++                input[index] = static_cast<uint8_t>(index + 1);
++            ufifo_atomic_size_t in = offset, out = offset;
++            kfifo_t fifo{&in, &out, kCapacity - 1};
++            std::array<uint8_t, kCapacity> ring{};
++            ASSERT_EQ(length, kfifo_in(&fifo, ring.data(), input, length));
++            ASSERT_EQ(length, kfifo_out_peek(&fifo, ring.data(), output, length));
++            EXPECT_EQ(0, memcmp(input, output, length));
++            EXPECT_EQ(offset, ufifo_atomic_load_relaxed(&out));
++            memset(output, SENTINEL, length);
++            ASSERT_EQ(length, kfifo_out(&fifo, ring.data(), output, length));
++            EXPECT_EQ(0, memcmp(input, output, length));
++            EXPECT_EQ(offset + length, ufifo_atomic_load_relaxed(&out));
++        }
++    }
++}
++} // namespace

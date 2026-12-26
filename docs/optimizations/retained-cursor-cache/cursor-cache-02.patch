@@ -1,0 +1,495 @@
+diff --git a/test/contract/ufifo_private_cache_layout_test.cpp b/test/contract/ufifo_private_cache_layout_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/test/contract/ufifo_private_cache_layout_test.cpp
+@@ -0,0 +1,57 @@
++#include <gtest/gtest.h>
++
++#include <array>
++#include <cstddef>
++
++extern "C" {
++#include "ufifo_internal.h"
++}
++
++namespace {
++struct FieldRange {
++    size_t offset;
++    size_t length;
++};
++
++constexpr size_t kMutableCacheLength = offsetof(ufifo_cursor_cache_t, valid) + sizeof(bool);
++
++bool SharesCacheLine(size_t phase, FieldRange first, FieldRange second)
++{
++    const size_t first_start = (phase + first.offset) / UFIFO_CACHELINE_SIZE;
++    const size_t first_end = (phase + first.offset + first.length - 1) / UFIFO_CACHELINE_SIZE;
++    const size_t second_start = (phase + second.offset) / UFIFO_CACHELINE_SIZE;
++    const size_t second_end = (phase + second.offset + second.length - 1) / UFIFO_CACHELINE_SIZE;
++    return first_start <= second_end && second_start <= first_end;
++}
++
++TEST(UfifoPrivateCacheLayoutTest, ReadonlyMetadataIsSeparatedAtEveryAddressPhase)
++{
++    const std::array<FieldRange, 3> metadata{{
++        {offsetof(ufifo_t, cache_enabled), sizeof(bool)},
++        {offsetof(ufifo_t, cursor_cache_possible), sizeof(bool)},
++        {offsetof(ufifo_t, cache_owner), sizeof(uint32_t)},
++    }};
++    const std::array<FieldRange, 2> writers{{
++        {offsetof(ufifo_t, write_cache), kMutableCacheLength},
++        {offsetof(ufifo_t, read_cache), kMutableCacheLength},
++    }};
++    for (size_t phase = 0; phase < UFIFO_CACHELINE_SIZE; ++phase) {
++        SCOPED_TRACE(phase);
++        for (const auto readonly : metadata) {
++            for (const auto writer : writers) {
++                EXPECT_FALSE(SharesCacheLine(phase, readonly, writer));
++            }
++        }
++    }
++}
++
++TEST(UfifoPrivateCacheLayoutTest, BothPrivateWritersRemainSeparatedAtEveryAddressPhase)
++{
++    const FieldRange writer{offsetof(ufifo_t, write_cache), kMutableCacheLength};
++    const FieldRange reader{offsetof(ufifo_t, read_cache), kMutableCacheLength};
++    for (size_t phase = 0; phase < UFIFO_CACHELINE_SIZE; ++phase) {
++        SCOPED_TRACE(phase);
++        EXPECT_FALSE(SharesCacheLine(phase, writer, reader));
++    }
++}
++} // namespace
+diff --git a/test/data/ufifo_cache_scope_test.cpp b/test/data/ufifo_cache_scope_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/test/data/ufifo_cache_scope_test.cpp
+@@ -0,0 +1,91 @@
++#include "ufifo_test_support.hpp"
++
++#include <tuple>
++
++namespace {
++using Scope = std::tuple<ufifo_data_mode_e, ufifo_lock_e, ufifo_role_e>;
++
++class UfifoCacheScopeTest : public ::testing::TestWithParam<Scope> {
++  protected:
++    void SetUp() override
++    {
++        ufifo_init_t init{};
++        init.opt = UFIFO_OPT_ALLOC;
++        init.role = std::get<2>(GetParam());
++        init.alloc.size = 8;
++        init.alloc.max_users = 1;
++        init.alloc.force = 1;
++        init.alloc.data_mode = std::get<0>(GetParam());
++        init.alloc.lock = std::get<1>(GetParam());
++        name_ = GenerateName("cache_scope");
++        ASSERT_EQ(0, ufifo_open(name_.c_str(), &init, &fifo_));
++    }
++
++    void TearDown() override
++    {
++        if (fifo_) {
++            EXPECT_EQ(0, ufifo_destroy(fifo_));
++        }
++    }
++
++    bool CachePossible() const
++    {
++        return std::get<0>(GetParam()) == UFIFO_DATA_SOLE && std::get<1>(GetParam()) == UFIFO_LOCK_NONE;
++    }
++
++    std::string name_;
++    ufifo_t *fifo_ = nullptr;
++};
++
++TEST_P(UfifoCacheScopeTest, RevocationScopeDoesNotFollowThisHandlesEligibility)
++{
++    const bool eligible = CachePossible() && std::get<2>(GetParam()) != UFIFO_ROLE_PRODUCER;
++    EXPECT_EQ(CachePossible(), fifo_->cursor_cache_possible);
++    EXPECT_EQ(eligible, fifo_->cache_enabled);
++    ufifo_atomic_uint64_t word = (UINT64_C(7) << 32) | 41U;
++    __ufifo_cache_invalidate_cursor(fifo_, &word);
++    EXPECT_EQ(CachePossible() ? 0U : 7U, ufifo_atomic_load_acquire(&word) >> 32);
++    EXPECT_EQ(41U, (uint32_t)ufifo_atomic_load_acquire(&word));
++}
++
++TEST_P(UfifoCacheScopeTest, RoundTripAndPermissionFailuresPreservePublicRoles)
++{
++    ufifo_t *writer = fifo_;
++    ufifo_t *reader = fifo_;
++    ufifo_t *attached = nullptr;
++    const ufifo_role_e role = std::get<2>(GetParam());
++    if (role != UFIFO_ROLE_DUPLEX) {
++        ufifo_init_t init{};
++        init.opt = UFIFO_OPT_ATTACH;
++        init.role = role == UFIFO_ROLE_PRODUCER ? UFIFO_ROLE_CONSUMER : UFIFO_ROLE_PRODUCER;
++        ASSERT_EQ(0, ufifo_open(name_.c_str(), &init, &attached));
++        if (role == UFIFO_ROLE_PRODUCER)
++            reader = attached;
++        else
++            writer = attached;
++    }
++    std::unique_ptr<ufifo_t, decltype(&ufifo_close)> guard(attached, ufifo_close);
++    char input[] = {0, 1, 2, 3, 4, 5};
++    char output[sizeof(input)]{};
++    ASSERT_EQ(sizeof(input), ufifo_put(writer, input, sizeof(input)));
++    ASSERT_EQ(sizeof(input), ufifo_get(reader, output, sizeof(output)));
++    EXPECT_EQ(0, memcmp(input, output, sizeof(input)));
++    EXPECT_EQ(CachePossible() ? reader->cache_owner : 0U,
++              ufifo_atomic_load_acquire(__ufifo_tx_wait_word(reader)) >> 32);
++    if (role == UFIFO_ROLE_PRODUCER) {
++        EXPECT_EQ(-EPERM, ufifo_get(fifo_, output, 1));
++        EXPECT_EQ(EPERM, errno);
++    } else if (role == UFIFO_ROLE_CONSUMER) {
++        EXPECT_EQ(-EPERM, ufifo_put(fifo_, input, 1));
++        EXPECT_EQ(EPERM, errno);
++    } else {
++        EXPECT_EQ(-EAGAIN, ufifo_get(fifo_, output, 1));
++        EXPECT_EQ(EAGAIN, errno);
++    }
++}
++
++INSTANTIATE_TEST_SUITE_P(ModesLocksRoles, UfifoCacheScopeTest,
++    ::testing::Combine(::testing::Values(UFIFO_DATA_SOLE, UFIFO_DATA_SHARED),
++                       ::testing::Values(UFIFO_LOCK_NONE, UFIFO_LOCK_THREAD, UFIFO_LOCK_PROCESS),
++                       ::testing::Values(UFIFO_ROLE_DUPLEX, UFIFO_ROLE_PRODUCER, UFIFO_ROLE_CONSUMER)));
++} // namespace
+diff --git a/test/data/ufifo_owner_cache_test.cpp b/test/data/ufifo_owner_cache_test.cpp
+new file mode 100644
+--- /dev/null
++++ b/test/data/ufifo_owner_cache_test.cpp
+@@ -0,0 +1,300 @@
++#include "ufifo_test_support.hpp"
++
++#include <array>
++
++namespace {
++constexpr size_t kCapacity = 8;
++using Bytes = std::array<uint8_t, kCapacity>;
++constexpr Bytes kInput{0, 1, 2, 3, 4, 5, 6, 7};
++
++uint32_t Owner(ufifo_atomic_uint64_t *word)
++{
++    return (uint32_t)(ufifo_atomic_load_acquire(word) >> 32);
++}
++
++size_t PutOneByte(uint8_t *first, size_t, uint8_t *, void *input)
++{
++    *first = *static_cast<uint8_t *>(input);
++    return 1;
++}
++
++size_t GetOneByte(uint8_t *first, size_t, uint8_t *, void *output)
++{
++    *static_cast<uint8_t *>(output) = *first;
++    return 1;
++}
++
++class UfifoOwnerCacheTest : public ::testing::Test {
++  protected:
++    void SetUp() override
++    {
++        name_ = GenerateName("owner_cache");
++        ufifo_init_t init{};
++        init.opt = UFIFO_OPT_ALLOC;
++        init.alloc.size = kCapacity;
++        init.alloc.max_users = 3;
++        init.alloc.force = 1;
++        ASSERT_EQ(0, ufifo_open(name_.c_str(), &init, &a_));
++        ASSERT_TRUE(a_->cache_enabled);
++        ASSERT_EQ(0, Attach(UFIFO_ROLE_DUPLEX, &b_));
++    }
++
++    void TearDown() override
++    {
++        if (b_) {
++            EXPECT_EQ(0, ufifo_close(b_));
++        }
++        if (a_) {
++            EXPECT_EQ(0, ufifo_destroy(a_));
++        }
++    }
++
++    int Attach(ufifo_role_e role, ufifo_t **result)
++    {
++        ufifo_init_t init{};
++        init.opt = UFIFO_OPT_ATTACH;
++        init.role = role;
++        return ufifo_open(name_.c_str(), &init, result);
++    }
++
++    Bytes input_ = kInput;
++    Bytes output_{};
++    std::string name_;
++    ufifo_t *a_ = nullptr;
++    ufifo_t *b_ = nullptr;
++};
++
++TEST_F(UfifoOwnerCacheTest, StableOwnerReusesConservativePeerAndRefreshesWhenNeeded)
++{
++    ASSERT_EQ(2, ufifo_put(a_, input_.data(), 2));
++    const size_t old_peer = a_->write_cache.peer;
++    ASSERT_EQ(2, ufifo_get(b_, output_.data(), 2));
++    ASSERT_EQ(2, ufifo_put(a_, input_.data() + 2, 2));
++    EXPECT_EQ(old_peer, a_->write_cache.peer);
++    ASSERT_EQ(6, ufifo_put(a_, input_.data() + 2, 6));
++    EXPECT_EQ(2U, a_->write_cache.peer);
++    EXPECT_EQ(-EAGAIN, ufifo_put(a_, input_.data(), 1));
++    EXPECT_EQ(a_->cache_owner, Owner(__ufifo_rx_wait_word(a_)));
++}
++
++TEST_F(UfifoOwnerCacheTest, WriterResetABARejectsFullBufferWithoutOverwrite)
++{
++    ASSERT_EQ(5, ufifo_put(a_, input_.data(), 5));
++    ASSERT_EQ(4, ufifo_get(a_, output_.data(), 4));
++    ASSERT_EQ(4, ufifo_put(a_, input_.data(), 4));
++    ASSERT_EQ(9U, a_->write_cache.own);
++    ASSERT_EQ(4U, a_->write_cache.peer);
++    ASSERT_EQ(0, ufifo_reset(b_));
++    ASSERT_EQ(8, ufifo_put(b_, input_.data(), 8));
++    ASSERT_EQ(1, ufifo_get(b_, output_.data(), 1));
++    ASSERT_EQ(1, ufifo_put(b_, input_.data(), 1));
++    ASSERT_EQ(9U, ufifo_atomic_load_acquire(a_->kfifo.in));
++    Bytes before{};
++    memcpy(before.data(), a_->shm_mem, before.size());
++    EXPECT_EQ(-EAGAIN, ufifo_put(a_, input_.data(), 3));
++    EXPECT_EQ(0, memcmp(before.data(), a_->shm_mem, before.size()));
++    EXPECT_EQ(9U, a_->write_cache.own);
++    EXPECT_EQ(1U, a_->write_cache.peer);
++}
++
++TEST_F(UfifoOwnerCacheTest, ReaderResetABARejectsEmptyBufferAndPreservesOutput)
++{
++    ASSERT_EQ(8, ufifo_put(a_, input_.data(), 8));
++    ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++    ASSERT_EQ(8U, a_->read_cache.peer);
++    ASSERT_EQ(0, ufifo_reset(b_));
++    ASSERT_EQ(1, ufifo_put(b_, input_.data(), 1));
++    ASSERT_EQ(1, ufifo_get(b_, output_.data(), 1));
++    ASSERT_EQ(1U, ufifo_atomic_load_acquire(a_->kfifo.out));
++    output_.fill(0xa5);
++    const Bytes before = output_;
++    EXPECT_EQ(-EAGAIN, ufifo_get(a_, output_.data(), 1));
++    EXPECT_EQ(before, output_);
++    EXPECT_EQ(1U, a_->read_cache.peer);
++}
++
++TEST_F(UfifoOwnerCacheTest, RegisteredWriterSwitchDoesNotLosePublishedPrefix)
++{
++    ASSERT_EQ(3, ufifo_put(a_, input_.data(), 3));
++    ASSERT_EQ(2, ufifo_put(b_, input_.data() + 3, 2));
++    EXPECT_EQ(b_->cache_owner, Owner(__ufifo_rx_wait_word(a_)));
++    ASSERT_EQ(3, ufifo_put(a_, input_.data() + 5, 3));
++    ASSERT_EQ(8, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(input_, output_);
++}
++
++TEST_F(UfifoOwnerCacheTest, PureProducerInvalidatesWithoutRegisteringOrOverwriting)
++{
++    ufifo_t *producer = nullptr;
++    ASSERT_EQ(0, Attach(UFIFO_ROLE_PRODUCER, &producer));
++    std::unique_ptr<ufifo_t, decltype(&ufifo_close)> guard(producer, ufifo_close);
++    EXPECT_FALSE(producer->registered);
++    EXPECT_FALSE(producer->cache_enabled);
++    EXPECT_EQ(2U, a_->ctrl->num_users);
++    ASSERT_EQ(3, ufifo_put(a_, input_.data(), 3));
++    ASSERT_EQ(2, ufifo_put(producer, input_.data() + 3, 2));
++    EXPECT_EQ(0U, Owner(__ufifo_rx_wait_word(a_)));
++    ASSERT_EQ(3, ufifo_put(a_, input_.data() + 5, 3));
++    ASSERT_EQ(8, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(input_, output_);
++    EXPECT_EQ(-EPERM, ufifo_get(producer, output_.data(), 1));
++}
++
++TEST_F(UfifoOwnerCacheTest, ResetByProducerClearsBothOwners)
++{
++    ASSERT_EQ(3, ufifo_put(a_, input_.data(), 3));
++    ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++    ufifo_t *producer = nullptr;
++    ASSERT_EQ(0, Attach(UFIFO_ROLE_PRODUCER, &producer));
++    std::unique_ptr<ufifo_t, decltype(&ufifo_close)> guard(producer, ufifo_close);
++    ASSERT_EQ(0, ufifo_reset(producer));
++    EXPECT_EQ(0U, Owner(__ufifo_rx_wait_word(a_)));
++    EXPECT_EQ(0U, Owner(__ufifo_tx_wait_word(a_)));
++    ASSERT_EQ(8, ufifo_put(a_, input_.data(), 8));
++    ASSERT_EQ(8, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(input_, output_);
++}
++
++TEST_F(UfifoOwnerCacheTest, ReusedSlotStartsWithInvalidLocalCache)
++{
++    ASSERT_EQ(3, ufifo_put(b_, input_.data(), 3));
++    const uint32_t identity = b_->cache_owner;
++    ASSERT_EQ(0, ufifo_close(b_));
++    b_ = nullptr;
++    ASSERT_EQ(0, Attach(UFIFO_ROLE_DUPLEX, &b_));
++    EXPECT_EQ(identity, b_->cache_owner);
++    EXPECT_FALSE(b_->write_cache.valid);
++    ASSERT_EQ(5, ufifo_put(b_, input_.data() + 3, 5));
++    ASSERT_EQ(8, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(input_, output_);
++}
++
++TEST_F(UfifoOwnerCacheTest, HookWriterRevokesOtherHandlesCacheDespiteBeingIneligible)
++{
++    ASSERT_EQ(0, ufifo_close(b_));
++    b_ = nullptr;
++    ufifo_init_t init{};
++    init.opt = UFIFO_OPT_ATTACH;
++    init.hook.recput = PutOneByte;
++    ASSERT_EQ(0, ufifo_open(name_.c_str(), &init, &b_));
++    EXPECT_FALSE(b_->cache_enabled);
++    EXPECT_TRUE(b_->cursor_cache_possible);
++    ASSERT_EQ(3, ufifo_put(a_, input_.data(), 3));
++    ASSERT_EQ(1, ufifo_put(b_, input_.data() + 3, 1));
++    EXPECT_EQ(0U, Owner(__ufifo_rx_wait_word(a_)));
++    ASSERT_EQ(4, ufifo_put(a_, input_.data() + 4, 4));
++    ASSERT_EQ(8, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(input_, output_);
++}
++
++TEST_F(UfifoOwnerCacheTest, HookReaderRevokesOtherHandlesCacheDespiteBeingIneligible)
++{
++    ASSERT_EQ(0, ufifo_close(b_));
++    b_ = nullptr;
++    ufifo_init_t init{};
++    init.opt = UFIFO_OPT_ATTACH;
++    init.hook.recget = GetOneByte;
++    ASSERT_EQ(0, ufifo_open(name_.c_str(), &init, &b_));
++    ASSERT_EQ(8, ufifo_put(a_, input_.data(), 8));
++    ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++    ASSERT_EQ(1, ufifo_get(b_, output_.data(), 1));
++    EXPECT_EQ(input_[1], output_[0]);
++    EXPECT_EQ(0U, Owner(__ufifo_tx_wait_word(a_)));
++    ASSERT_EQ(6, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(0, memcmp(input_.data() + 2, output_.data(), 6));
++}
++
++TEST_F(UfifoOwnerCacheTest, ManagementAndBlockingConsumptionInvalidateReader)
++{
++    for (int operation = 0; operation < 4; ++operation) {
++        SCOPED_TRACE(operation);
++        ASSERT_EQ(0, ufifo_reset(a_));
++        ASSERT_EQ(8, ufifo_put(a_, input_.data(), 8));
++        ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++        if (operation == 0) {
++            ASSERT_EQ(1, ufifo_skip(b_));
++        } else if (operation == 1) {
++            ASSERT_EQ(0, ufifo_oldest(b_, 0));
++        } else if (operation == 2) {
++            ASSERT_EQ(1, ufifo_get_block(b_, output_.data(), 1));
++        } else {
++            ASSERT_EQ(1, ufifo_get_timeout(b_, output_.data(), 1, 100));
++        }
++        EXPECT_EQ(operation == 2 ? b_->cache_owner : 0U, Owner(__ufifo_tx_wait_word(a_)));
++        ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++        EXPECT_EQ(operation == 1 ? 1 : 2, output_[0]);
++    }
++}
++
++TEST_F(UfifoOwnerCacheTest, FailedSeekDrainsAndInvalidatesReader)
++{
++    ASSERT_EQ(8, ufifo_put(a_, input_.data(), 8));
++    ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++    EXPECT_EQ(-ESPIPE, ufifo_newest(b_, 99));
++    EXPECT_EQ(0U, Owner(__ufifo_tx_wait_word(a_)));
++    EXPECT_EQ(-EAGAIN, ufifo_get(a_, output_.data(), 1));
++}
++
++TEST_F(UfifoOwnerCacheTest, BlockingAndTimedPublicationInvalidateWriter)
++{
++    ASSERT_EQ(2, ufifo_put(a_, input_.data(), 2));
++    ASSERT_EQ(2, ufifo_put_block(b_, input_.data() + 2, 2));
++    EXPECT_EQ(b_->cache_owner, Owner(__ufifo_rx_wait_word(a_)));
++    ASSERT_EQ(2, ufifo_put(a_, input_.data() + 4, 2));
++    ASSERT_EQ(2, ufifo_put_timeout(b_, input_.data() + 6, 2, 100));
++    ASSERT_EQ(8, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(input_, output_);
++}
++
++TEST_F(UfifoOwnerCacheTest, ZeroLengthShortReadAndOversizePreserveContract)
++{
++    EXPECT_EQ(-EAGAIN, ufifo_get(a_, output_.data(), 0));
++    EXPECT_EQ(0, ufifo_put(a_, input_.data(), 0));
++    EXPECT_EQ(-EMSGSIZE, ufifo_put(a_, input_.data(), kCapacity + 1));
++    ASSERT_EQ(3, ufifo_put(a_, input_.data(), 3));
++    output_.fill(0xa5);
++    EXPECT_EQ(0, ufifo_get(a_, output_.data(), 0));
++    EXPECT_EQ(0xa5, output_[0]);
++    ASSERT_EQ(3, ufifo_get(a_, output_.data(), kCapacity));
++    EXPECT_EQ(0, memcmp(input_.data(), output_.data(), 3));
++    EXPECT_EQ(0xa5, output_[3]);
++    EXPECT_EQ(-EAGAIN, ufifo_get(a_, output_.data(), 1));
++}
++
++TEST_F(UfifoOwnerCacheTest, PeekDoesNotInvalidateOrConsumeCachedPrefix)
++{
++    ASSERT_EQ(8, ufifo_put(a_, input_.data(), 8));
++    ASSERT_EQ(1, ufifo_get(a_, output_.data(), 1));
++    ASSERT_EQ(7, ufifo_peek(b_, output_.data(), 8));
++    EXPECT_EQ(a_->cache_owner, Owner(__ufifo_tx_wait_word(a_)));
++    ASSERT_EQ(7, ufifo_get(a_, output_.data(), 8));
++    EXPECT_EQ(0, memcmp(input_.data() + 1, output_.data(), 7));
++}
++
++TEST(UfifoOwnerWaitWordTest, OwnerIsPreservedByArmsNotificationAndLowEpochWrap)
++{
++    for (uint32_t owner : {1U, 7U, UINT32_MAX}) {
++        const uint64_t high = (uint64_t)owner << 32;
++        ufifo_atomic_uint64_t word = high | (UINT32_MAX - 1U);
++        EXPECT_EQ(UINT32_MAX, __ufifo_wait_arm(&word));
++        __ufifo_wait_notify(&word);
++        EXPECT_EQ(high, ufifo_atomic_load_acquire(&word));
++        const timespec expired{};
++        EXPECT_EQ(0, __ufifo_futex_wait(&word, UINT32_MAX, &expired));
++        EXPECT_EQ(1U, __ufifo_wait_arm(&word));
++        __ufifo_cache_invalidate(&word);
++        EXPECT_EQ(1U, ufifo_atomic_load_acquire(&word));
++        __ufifo_wait_notify(&word);
++        EXPECT_EQ(2U, ufifo_atomic_load_acquire(&word));
++    }
++}
++
++TEST(UfifoOwnerWaitWordTest, OwnerChangesAloneDoNotPretendToNotify)
++{
++    ufifo_atomic_uint64_t word = (UINT64_C(7) << 32) | 41U;
++    __ufifo_cache_invalidate(&word);
++    const timespec expired{};
++    EXPECT_EQ(-ETIMEDOUT, __ufifo_futex_wait(&word, 41U, &expired));
++    EXPECT_EQ(41U, ufifo_atomic_load_acquire(&word));
++}
++} // namespace
+diff --git a/test/data/ufifo_read_cursor_test.cpp b/test/data/ufifo_read_cursor_test.cpp
+--- a/test/data/ufifo_read_cursor_test.cpp
++++ b/test/data/ufifo_read_cursor_test.cpp
+@@ -154,6 +154,7 @@
+         output.fill(kSentinel);
+         const auto before = output;
+         reader_->hook.recget = FailingReadHook;
++        reader_->cache_enabled = false;
+         EXPECT_EQ(-EIO, Read(variant, output.data(), output.size()));
+         EXPECT_EQ(EIO, errno);
+         EXPECT_EQ(before, output);
+diff --git a/test/lifecycle/ufifo_data_lock_test.cpp b/test/lifecycle/ufifo_data_lock_test.cpp
+--- a/test/lifecycle/ufifo_data_lock_test.cpp
++++ b/test/lifecycle/ufifo_data_lock_test.cpp
+@@ -10,7 +10,7 @@
+ int __real_pthread_mutex_consistent(pthread_mutex_t *mutex);
+ int __real_pthread_mutex_unlock(pthread_mutex_t *mutex);
+ void __real___ufifo_reset_data_locked(ufifo_t *handle);
+-void __real___ufifo_wait_notify(ufifo_atomic_uint32_t *word);
++void __real___ufifo_wait_notify(ufifo_atomic_uint64_t *word);
+ }
+ 
+ namespace {
+@@ -171,7 +171,7 @@
+     current_script->events.push_back(Event::Reset);
+ }
+ 
+-extern "C" void __wrap___ufifo_wait_notify(ufifo_atomic_uint32_t *word)
++extern "C" void __wrap___ufifo_wait_notify(ufifo_atomic_uint64_t *word)
+ {
+     if (!current_script)
+         return __real___ufifo_wait_notify(word);

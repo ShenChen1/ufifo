@@ -1,0 +1,483 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -37,6 +37,7 @@
+ 
+ # Library source files
+ set(LIB_SOURCES
++    src/ufifo_cache.c
+     src/ufifo_capacity.c
+     src/ufifo_opts.c
+     src/ufifo_state.c
+diff --git a/cmake/GTest.cmake b/cmake/GTest.cmake
+--- a/cmake/GTest.cmake
++++ b/cmake/GTest.cmake
+@@ -15,9 +15,12 @@
+     test/contract/ufifo_api_test.cpp
+     test/contract/ufifo_errno_test.cpp
+     test/contract/ufifo_layout_test.cpp
++    test/contract/ufifo_private_cache_layout_test.cpp
+     test/contract/ufifo_role_test.cpp
+ )
+ set(UFIFO_DATA_TEST_SOURCES
++    test/data/ufifo_owner_cache_test.cpp
++    test/data/ufifo_cache_scope_test.cpp
+     test/data/kfifo_copy_test.cpp
+     test/data/ufifo_prechecked_write_test.cpp
+     test/data/ufifo_read_cursor_test.cpp
+@@ -95,6 +98,17 @@
+     gtest_discover_tests(ufifo_wait_protocol_test NO_PRETTY_VALUES PROPERTIES TIMEOUT 5)
+ endif()
+ 
++add_executable(ufifo_block_cache_test test/wait/ufifo_block_cache_test.cpp)
++target_link_libraries(ufifo_block_cache_test PRIVATE ufifo_static ${RT_LIBRARY} ${PTHREAD_LIBRARY} GTest::gtest_main)
++target_compile_options(ufifo_block_cache_test PRIVATE -g -O3 -Wall -Werror)
++target_link_options(ufifo_block_cache_test PRIVATE
++    -Wl,--wrap=__ufifo_wait_arm
++    -Wl,--wrap=__ufifo_futex_wait
++)
++if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
++    gtest_discover_tests(ufifo_block_cache_test PROPERTIES TIMEOUT 5)
++endif()
++
+ add_executable(ufifo_data_lock_test test/lifecycle/ufifo_data_lock_test.cpp)
+ target_link_libraries(ufifo_data_lock_test PRIVATE ufifo_static ${RT_LIBRARY} ${PTHREAD_LIBRARY} GTest::gtest_main)
+ target_compile_options(ufifo_data_lock_test PRIVATE -g -O0 -Wall -Werror)
+diff --git a/inc/ufifo_internal.h b/inc/ufifo_internal.h
+--- a/inc/ufifo_internal.h
++++ b/inc/ufifo_internal.h
+@@ -26,6 +26,14 @@
+     bool data_lock_held;
+ } ufifo_wait_result_t;
+ 
++/* Separate same-handle SPSC private writers without imposing allocator alignment. */
++typedef struct {
++    size_t own;
++    size_t peer;
++    bool valid;
++    uint8_t reserved[128U - 2U * sizeof(size_t) - sizeof(bool)];
++} ufifo_cursor_cache_t;
++
+ struct ufifo {
+     uint32_t magic;
+     pid_t owner_pid;
+@@ -46,7 +54,19 @@
+     void *shm_mem;
+ 
+     ufifo_ctrl_t *ctrl;
++    bool cache_enabled;
++    bool cursor_cache_possible;
++    uint32_t cache_owner;
++    /* Keep opposite-side readonly metadata off private writer lines at any allocation phase. */
++    uint8_t readonly_cache_gap[UFIFO_CACHELINE_SIZE];
++    ufifo_cursor_cache_t write_cache;
++    ufifo_cursor_cache_t read_cache;
+ };
++
++/* ufifo_cache.c */
++void __ufifo_cache_configure(ufifo_t *handle);
++ssize_t __ufifo_cache_put(ufifo_t *handle, void *buf, size_t size);
++ssize_t __ufifo_cache_get(ufifo_t *handle, void *buf, size_t size);
+ 
+ /* ufifo_process.c */
+ int __ufifo_process_identity_init(void);
+@@ -135,13 +155,20 @@
+ {
+     return &handle->ctrl->users[__ufifo_rx_slot_id(handle)];
+ }
+-static inline ufifo_atomic_uint32_t *__ufifo_rx_wait_word(ufifo_t *handle)
++static inline ufifo_atomic_uint64_t *__ufifo_rx_wait_word(ufifo_t *handle)
+ {
+     return &handle->ctrl->rx_wait.value;
+ }
+-static inline ufifo_atomic_uint32_t *__ufifo_tx_wait_word(ufifo_t *handle)
++static inline ufifo_atomic_uint64_t *__ufifo_tx_wait_word(ufifo_t *handle)
+ {
+     return &handle->ctrl->tx_wait.value;
++}
++
++/* Noncached SOLE/NONE producers and hook users must still revoke another handle's cache. */
++static inline void __ufifo_cache_invalidate_cursor(ufifo_t *handle, ufifo_atomic_uint64_t *word)
++{
++    if (handle->cursor_cache_possible)
++        __ufifo_cache_invalidate(word);
+ }
+ void __ufifo_log(const char *fmt, ...);
+ 
+diff --git a/inc/ufifo_layout.h b/inc/ufifo_layout.h
+--- a/inc/ufifo_layout.h
++++ b/inc/ufifo_layout.h
+@@ -8,13 +8,13 @@
+ #include "ufifo.h"
+ #include "utils.h"
+ 
+-#define UFIFO_LAYOUT_ABI 4U
++#define UFIFO_LAYOUT_ABI 20U
+ #define UFIFO_CACHELINE_SIZE 64U
+ 
+-/* Keep independently published RX/TX epochs on separate cache lines. */
++/* High 32 bits identify cursor-cache ownership; low 32 bits retain the wait epoch. */
+ typedef struct __attribute__((aligned(UFIFO_CACHELINE_SIZE))) {
+-    ufifo_atomic_uint32_t value;
+-    uint8_t reserved[UFIFO_CACHELINE_SIZE - sizeof(ufifo_atomic_uint32_t)];
++    ufifo_atomic_uint64_t value;
++    uint8_t reserved[UFIFO_CACHELINE_SIZE - sizeof(ufifo_atomic_uint64_t)];
+ } ufifo_wait_word_t;
+ 
+ /*
+diff --git a/inc/ufifo_wait_word.h b/inc/ufifo_wait_word.h
+--- a/inc/ufifo_wait_word.h
++++ b/inc/ufifo_wait_word.h
+@@ -6,10 +6,12 @@
+ #include "utils.h"
+ 
+ #define UFIFO_WAIT_ARMED 1U
++#define UFIFO_WAIT_OWNER_MASK UINT64_C(0xffffffff00000000)
+ 
+-uint32_t __ufifo_wait_arm(ufifo_atomic_uint32_t *wait_word);
+-int __ufifo_futex_wait(ufifo_atomic_uint32_t *wait_word, uint32_t expected, const struct timespec *deadline);
++uint32_t __ufifo_wait_arm(ufifo_atomic_uint64_t *wait_word);
++int __ufifo_futex_wait(ufifo_atomic_uint64_t *wait_word, uint32_t expected, const struct timespec *deadline);
+ /* Caller must publish the predicate before notifying its wait word. */
+-void __ufifo_wait_notify(ufifo_atomic_uint32_t *wait_word);
++void __ufifo_wait_notify(ufifo_atomic_uint64_t *wait_word);
++void __ufifo_cache_invalidate(ufifo_atomic_uint64_t *wait_word);
+ 
+ #endif /* UFIFO_WAIT_WORD_H */
+diff --git a/inc/utils.h b/inc/utils.h
+--- a/inc/utils.h
++++ b/inc/utils.h
+@@ -33,6 +33,7 @@
+ typedef bool ufifo_atomic_bool_t;
+ typedef size_t ufifo_atomic_size_t;
+ typedef uint32_t ufifo_atomic_uint32_t;
++typedef uint64_t ufifo_atomic_uint64_t;
+ 
+ #define ufifo_atomic_load_relaxed(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+ #define ufifo_atomic_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+diff --git a/src/ufifo_cache.c b/src/ufifo_cache.c
+new file mode 100644
+--- /dev/null
++++ b/src/ufifo_cache.c
+@@ -0,0 +1,90 @@
++#include "ufifo_internal.h"
++
++_Static_assert(__atomic_always_lock_free(sizeof(uint64_t), 0), "Owner wait words require lock-free 64-bit atomics");
++_Static_assert(sizeof(ufifo_cursor_cache_t) == 128U, "Private cache spacing must remain fixed");
++
++void __ufifo_cache_configure(ufifo_t *handle)
++{
++    handle->cursor_cache_possible = !handle->is_shared && handle->lock_type == UFIFO_LOCK_NONE;
++    if (!handle->cursor_cache_possible || !handle->registered)
++        return;
++    if (handle->user_id >= UINT32_MAX)
++        return;
++    if (handle->hook.recsize || handle->hook.rectag || handle->hook.recput || handle->hook.recget)
++        return;
++    handle->cache_owner = (uint32_t)handle->user_id + 1U;
++    handle->cache_enabled = true;
++}
++
++static void __ufifo_cache_claim(ufifo_t *handle,
++                                ufifo_cursor_cache_t *cache,
++                                ufifo_atomic_uint64_t *word,
++                                ufifo_atomic_size_t *own,
++                                ufifo_atomic_size_t *peer)
++{
++    uint64_t observed = ufifo_atomic_load_acquire(word);
++    const uint64_t owner = (uint64_t)handle->cache_owner << 32;
++    if (cache->valid && (observed & UFIFO_WAIT_OWNER_MASK) == owner)
++        return;
++    cache->own = ufifo_atomic_load_relaxed(own);
++    cache->peer = ufifo_atomic_load_acquire(peer);
++    cache->valid = true;
++    /* Same-direction data updates are externally serialized; opposite wait changes may race. */
++    for (;;) {
++        const uint64_t desired = owner | (uint32_t)observed;
++        if (ufifo_atomic_compare_exchange_acq_rel(word, &observed, desired))
++            return;
++    }
++}
++
++inline __attribute__((always_inline)) ssize_t __ufifo_cache_put(ufifo_t *handle, void *buf, size_t size)
++{
++    int ret = __ufifo_check_write_permission(handle);
++    if (ret < 0)
++        return ret;
++    const size_t capacity = handle->kfifo.mask + 1;
++    if (size > capacity) {
++        errno = EMSGSIZE;
++        return -EMSGSIZE;
++    }
++    ufifo_cursor_cache_t *cache = &handle->write_cache;
++    __ufifo_cache_claim(handle, cache, __ufifo_rx_wait_word(handle), handle->kfifo.in, handle->kfifo.out);
++    size_t available = capacity - (cache->own - cache->peer);
++    if (available < size) {
++        cache->peer = ufifo_atomic_load_acquire(handle->kfifo.out);
++        available = capacity - (cache->own - cache->peer);
++    }
++    if (available < size) {
++        errno = EAGAIN;
++        return -EAGAIN;
++    }
++    __kfifo_copy_in(&handle->kfifo, handle->shm_mem, buf, size, cache->own);
++    cache->own += size;
++    ufifo_atomic_store_release(handle->kfifo.in, cache->own);
++    __ufifo_notify_readers(handle);
++    return (ssize_t)size;
++}
++
++inline __attribute__((always_inline)) ssize_t __ufifo_cache_get(ufifo_t *handle, void *buf, size_t size)
++{
++    int ret = __ufifo_check_read_permission(handle);
++    if (ret < 0)
++        return ret;
++    ufifo_cursor_cache_t *cache = &handle->read_cache;
++    __ufifo_cache_claim(handle, cache, __ufifo_tx_wait_word(handle), handle->kfifo.out, handle->kfifo.in);
++    size_t available = cache->peer - cache->own;
++    if (available == 0 || available < size) {
++        cache->peer = ufifo_atomic_load_acquire(handle->kfifo.in);
++        available = cache->peer - cache->own;
++    }
++    if (available == 0) {
++        errno = EAGAIN;
++        return -EAGAIN;
++    }
++    const size_t length = min(size, available);
++    __kfifo_copy_out(&handle->kfifo, handle->shm_mem, buf, length, cache->own);
++    cache->own += length;
++    ufifo_atomic_store_release(handle->kfifo.out, cache->own);
++    __ufifo_notify_writers(handle);
++    return (ssize_t)length;
++}
+diff --git a/src/ufifo_info.c b/src/ufifo_info.c
+--- a/src/ufifo_info.c
++++ b/src/ufifo_info.c
+@@ -75,8 +75,8 @@
+     __ufifo_log("Pointers: in = %zu (offset: %zu), out = %zu (offset: %zu)\n", in, in & mask, out, out & mask);
+ 
+     __ufifo_log("Wait Words: tx = %u, rx = %u\n",
+-                ufifo_atomic_load_acquire(__ufifo_tx_wait_word(handle)),
+-                ufifo_atomic_load_acquire(__ufifo_rx_wait_word(handle)));
++                (uint32_t)ufifo_atomic_load_acquire(__ufifo_tx_wait_word(handle)),
++                (uint32_t)ufifo_atomic_load_acquire(__ufifo_rx_wait_word(handle)));
+ 
+     for (size_t i = 0; i < handle->ctrl->max_users; i++) {
+         if (ufifo_atomic_load_relaxed(&handle->ctrl->users[i].active)) {
+diff --git a/src/ufifo_init.c b/src/ufifo_init.c
+--- a/src/ufifo_init.c
++++ b/src/ufifo_init.c
+@@ -221,6 +221,7 @@
+     } else {
+         handle->kfifo.out = &__ufifo_rx_ctrl(handle)->out;
+     }
++    __ufifo_cache_configure(handle);
+     if (initialize)
+         return kfifo_init(&handle->kfifo, handle->shm_size);
+     handle->kfifo.mask = handle->ctrl->mask;
+diff --git a/src/ufifo_opts.c b/src/ufifo_opts.c
+--- a/src/ufifo_opts.c
++++ b/src/ufifo_opts.c
+@@ -87,6 +87,7 @@
+ 
+ static inline int __ufifo_publish_data(ufifo_t *handle, void *buf, size_t size, size_t *length)
+ {
++    __ufifo_cache_invalidate_cursor(handle, __ufifo_rx_wait_word(handle));
+     if (unlikely(handle->hook.recput)) {
+         const size_t in = ufifo_atomic_load_relaxed(handle->kfifo.in);
+         const size_t offset = handle->kfifo.mask & in;
+@@ -151,6 +152,8 @@
+     int ret = __ufifo_validate_handle(handle);
+     if (ret < 0)
+         return ret;
++    if (handle->cache_enabled)
++        return __ufifo_cache_put(handle, buf, size);
+     return __ufifo_put(handle, buf, size, UFIFO_WAIT_NONE, 0);
+ }
+ 
+@@ -159,6 +162,11 @@
+     int ret = __ufifo_validate_handle(handle);
+     if (ret < 0)
+         return ret;
++    if (handle->cache_enabled) {
++        const ssize_t cached = __ufifo_cache_put(handle, buf, size);
++        if (cached != -EAGAIN)
++            return cached;
++    }
+     return __ufifo_put(handle, buf, size, UFIFO_WAIT_BLOCK, 0);
+ }
+ 
+@@ -205,6 +213,7 @@
+         goto end;
+     }
+ 
++    __ufifo_cache_invalidate_cursor(handle, __ufifo_tx_wait_word(handle));
+     size_t old_out = ufifo_atomic_load_relaxed(handle->kfifo.out);
+     if (unlikely(handle->hook.recget)) {
+         size_t out = old_out;
+@@ -232,6 +241,8 @@
+     int ret = __ufifo_validate_handle(handle);
+     if (ret < 0)
+         return ret;
++    if (handle->cache_enabled)
++        return __ufifo_cache_get(handle, buf, size);
+     return __ufifo_get(handle, buf, size, UFIFO_WAIT_NONE, 0);
+ }
+ 
+@@ -240,6 +251,11 @@
+     int ret = __ufifo_validate_handle(handle);
+     if (ret < 0)
+         return ret;
++    if (handle->cache_enabled) {
++        const ssize_t cached = __ufifo_cache_get(handle, buf, size);
++        if (cached != -EAGAIN)
++            return cached;
++    }
+     return __ufifo_get(handle, buf, size, UFIFO_WAIT_BLOCK, 0);
+ }
+ 
+@@ -343,6 +359,7 @@
+         errno = -lock_ret;
+         return lock_ret;
+     }
++    __ufifo_cache_invalidate_cursor(handle, __ufifo_tx_wait_word(handle));
+     tmp = ufifo_atomic_load_relaxed(handle->kfifo.out);
+     size_t in_val = ufifo_atomic_load_acquire(handle->kfifo.in);
+     while (tmp != in_val) {
+diff --git a/src/ufifo_state.c b/src/ufifo_state.c
+--- a/src/ufifo_state.c
++++ b/src/ufifo_state.c
+@@ -24,6 +24,8 @@
+ 
+ void __ufifo_reset_data_locked(ufifo_t *handle)
+ {
++    __ufifo_cache_invalidate_cursor(handle, __ufifo_rx_wait_word(handle));
++    __ufifo_cache_invalidate_cursor(handle, __ufifo_tx_wait_word(handle));
+     ufifo_atomic_store_release(handle->kfifo.in, 0);
+     ufifo_atomic_store_release(handle->kfifo.out, 0);
+     if (__ufifo_is_shared(handle)) {
+@@ -94,6 +96,7 @@
+         errno = -ret;
+         return ret;
+     }
++    __ufifo_cache_invalidate_cursor(handle, __ufifo_tx_wait_word(handle));
+     size_t out = ufifo_atomic_load_relaxed(handle->kfifo.out);
+     size_t len = __ufifo_rx_data_len_at(handle, out, ufifo_atomic_load_acquire(handle->kfifo.in));
+     ret = __ufifo_length_result(len, &result);
+diff --git a/src/ufifo_wait.c b/src/ufifo_wait.c
+--- a/src/ufifo_wait.c
++++ b/src/ufifo_wait.c
+@@ -2,7 +2,7 @@
+ #include "ufifo_predicate.h"
+ 
+ static int __ufifo_wait_on_word(ufifo_t *handle,
+-                                ufifo_atomic_uint32_t *wait_word,
++                                ufifo_atomic_uint64_t *wait_word,
+                                 uint32_t expected,
+                                 const struct timespec *deadline,
+                                 ufifo_wait_result_t *result)
+@@ -78,7 +78,7 @@
+             break;
+         }
+ 
+-        ufifo_atomic_uint32_t *wait_word = __ufifo_tx_wait_word(handle);
++        ufifo_atomic_uint64_t *wait_word = __ufifo_tx_wait_word(handle);
+         const uint32_t expected = __ufifo_wait_arm(wait_word);
+         if (__ufifo_tx_available_after_arm(handle) >= size)
+             continue;
+@@ -103,7 +103,7 @@
+ {
+     int ret = 0;
+     size_t len = 0;
+-    ufifo_atomic_uint32_t *wait_word = __ufifo_rx_wait_word(handle);
++    ufifo_atomic_uint64_t *wait_word = __ufifo_rx_wait_word(handle);
+ 
+     while ((len = __ufifo_rx_data_len_for_wait(handle)) == 0) {
+         if (wait_type == UFIFO_WAIT_NONE) {
+diff --git a/src/ufifo_wait_word.c b/src/ufifo_wait_word.c
+--- a/src/ufifo_wait_word.c
++++ b/src/ufifo_wait_word.c
+@@ -6,31 +6,52 @@
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
+-uint32_t __ufifo_wait_arm(ufifo_atomic_uint32_t *wait_word)
++static uint32_t *__ufifo_futex_address(ufifo_atomic_uint64_t *wait_word)
+ {
+-    return ufifo_atomic_fetch_or_seq_cst(wait_word, UFIFO_WAIT_ARMED) | UFIFO_WAIT_ARMED;
++#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    return (uint32_t *)wait_word;
++#elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    return (uint32_t *)wait_word + 1;
++#else
++#error Unsupported byte order
++#endif
+ }
+ 
+-int __ufifo_futex_wait(ufifo_atomic_uint32_t *wait_word, uint32_t expected, const struct timespec *deadline)
++uint32_t __ufifo_wait_arm(ufifo_atomic_uint64_t *wait_word)
+ {
+-    int ret = syscall(SYS_futex, wait_word, FUTEX_WAIT_BITSET, expected, deadline, NULL, FUTEX_BITSET_MATCH_ANY);
++    return (uint32_t)ufifo_atomic_fetch_or_seq_cst(wait_word, UFIFO_WAIT_ARMED) | UFIFO_WAIT_ARMED;
++}
++
++int __ufifo_futex_wait(ufifo_atomic_uint64_t *wait_word, uint32_t expected, const struct timespec *deadline)
++{
++    int ret = syscall(SYS_futex, __ufifo_futex_address(wait_word), FUTEX_WAIT_BITSET,
++                      expected, deadline, NULL, FUTEX_BITSET_MATCH_ANY);
+ 
+     if (ret == 0 || errno == EAGAIN)
+         return 0;
+     return -errno;
+ }
+ 
+-void __ufifo_wait_notify(ufifo_atomic_uint32_t *wait_word)
++void __ufifo_wait_notify(ufifo_atomic_uint64_t *wait_word)
+ {
+     /* Together with SC arm and predicate recheck, this StoreLoad edge prevents lost wakeups. */
+     ufifo_atomic_thread_fence_seq_cst();
+-    uint32_t observed = ufifo_atomic_load_seq_cst(wait_word);
++    uint64_t observed = ufifo_atomic_load_seq_cst(wait_word);
+ 
+     while (observed & UFIFO_WAIT_ARMED) {
+-        const uint32_t next_epoch = observed + 1U;
++        const uint64_t next_epoch = (observed & UFIFO_WAIT_OWNER_MASK) | (uint32_t)((uint32_t)observed + 1U);
+         if (!ufifo_atomic_compare_exchange_acq_rel(wait_word, &observed, next_epoch))
+             continue;
+-        syscall(SYS_futex, wait_word, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
++        syscall(SYS_futex, __ufifo_futex_address(wait_word), FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+         return;
+     }
+ }
++
++void __ufifo_cache_invalidate(ufifo_atomic_uint64_t *wait_word)
++{
++    uint64_t observed = ufifo_atomic_load_acquire(wait_word);
++    while (observed & UFIFO_WAIT_OWNER_MASK) {
++        if (ufifo_atomic_compare_exchange_acq_rel(wait_word, &observed, (uint32_t)observed))
++            return;
++    }
++}
+diff --git a/test/contract/ufifo_errno_test.cpp b/test/contract/ufifo_errno_test.cpp
+--- a/test/contract/ufifo_errno_test.cpp
++++ b/test/contract/ufifo_errno_test.cpp
+@@ -178,7 +178,7 @@
+ TEST_F(UfifoErrnoTest, StrictTimeoutWithSpuriousWakeup)
+ {
+     char data = 'A';
+-    ufifo_atomic_uint32_t *wait_word = __ufifo_rx_wait_word(fifo);
++    ufifo_atomic_uint64_t *wait_word = __ufifo_rx_wait_word(fifo);
+ 
+     std::thread t([&]() {
+         for (int i = 0; i < 5; i++) {
+diff --git a/test/contract/ufifo_layout_test.cpp b/test/contract/ufifo_layout_test.cpp
+--- a/test/contract/ufifo_layout_test.cpp
++++ b/test/contract/ufifo_layout_test.cpp
+@@ -25,6 +25,7 @@
+     EXPECT_TRUE(__atomic_always_lock_free(sizeof(ufifo_atomic_bool_t), nullptr));
+     EXPECT_TRUE(__atomic_always_lock_free(sizeof(ufifo_atomic_size_t), nullptr));
+     EXPECT_TRUE(__atomic_always_lock_free(sizeof(ufifo_atomic_uint32_t), nullptr));
++    EXPECT_TRUE(__atomic_always_lock_free(sizeof(ufifo_atomic_uint64_t), nullptr));
+ }
+ 
+ TEST(UfifoLayoutTest, CompareExchangeUpdatesExpectedOnlyOnFailure)

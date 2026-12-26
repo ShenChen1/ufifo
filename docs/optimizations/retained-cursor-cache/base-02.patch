@@ -1,0 +1,343 @@
+diff --git a/test/data/ufifo_prechecked_write_test.cpp b/test/data/ufifo_prechecked_write_test.cpp
+new file mode 100644
+index 0000000..3da74c2
+--- /dev/null
++++ b/test/data/ufifo_prechecked_write_test.cpp
+@@ -0,0 +1,160 @@
++#include "ufifo_test_support.hpp"
++
++#include <array>
++#include <tuple>
++
++namespace {
++using Configuration = std::tuple<ufifo_data_mode_e, ufifo_lock_e, ufifo_role_e>;
++constexpr size_t kCapacity = 8;
++enum class PutVariant { Nonblocking, Blocking, Timed };
++constexpr std::array<PutVariant, 3> kPutVariants{
++    PutVariant::Nonblocking, PutVariant::Blocking, PutVariant::Timed};
++constexpr std::array<uint8_t, kCapacity> kInput{0, 1, 2, 3, 4, 5, 6, 7};
++
++class UfifoPrecheckedWriteTest : public ::testing::TestWithParam<Configuration> {
++  protected:
++    void SetUp() override
++    {
++        ufifo_init_t init{};
++        init.opt = UFIFO_OPT_ALLOC;
++        init.role = std::get<2>(GetParam());
++        init.alloc.size = kCapacity;
++        init.alloc.force = 1;
++        init.alloc.max_users = 1;
++        init.alloc.data_mode = std::get<0>(GetParam());
++        init.alloc.lock = std::get<1>(GetParam());
++        const std::string name = GenerateName("prechecked");
++        ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &writer_));
++        reader_ = writer_;
++        if (init.role == UFIFO_ROLE_DUPLEX)
++            return;
++        init.opt = UFIFO_OPT_ATTACH;
++        init.role = UFIFO_ROLE_CONSUMER;
++        reader_ = nullptr;
++        ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &reader_));
++    }
++
++    void TearDown() override
++    {
++        if (reader_ && reader_ != writer_) {
++            EXPECT_EQ(0, ufifo_close(reader_));
++        }
++        if (writer_) {
++            EXPECT_EQ(0, ufifo_destroy(writer_));
++        }
++    }
++
++    ssize_t Put(PutVariant variant, void *data, size_t length)
++    {
++        if (variant == PutVariant::Nonblocking)
++            return ufifo_put(writer_, data, length);
++        if (variant == PutVariant::Blocking)
++            return ufifo_put_block(writer_, data, length);
++        return ufifo_put_timeout(writer_, data, length, 1000);
++    }
++
++    ufifo_t *writer_ = nullptr;
++    ufifo_t *reader_ = nullptr;
++};
++
++TEST_P(UfifoPrecheckedWriteTest, ExactCapacityWriteCrossesRingTail)
++{
++    for (const auto variant : kPutVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        auto input = kInput;
++        std::array<uint8_t, kCapacity> output{};
++        ASSERT_EQ(3, Put(variant, input.data(), 3));
++        ASSERT_EQ(3, ufifo_get(reader_, output.data(), 3));
++        EXPECT_EQ(0, memcmp(input.data(), output.data(), 3));
++        ASSERT_EQ(kCapacity, Put(variant, input.data(), input.size()));
++        ASSERT_EQ(kCapacity, ufifo_get(reader_, output.data(), output.size()));
++        EXPECT_EQ(input, output);
++    }
++}
++
++TEST_P(UfifoPrecheckedWriteTest, RejectedWritesPreserveUnreadBytes)
++{
++    for (const auto variant : kPutVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        auto input = kInput;
++        std::array<uint8_t, kCapacity + 1> oversized{};
++        ASSERT_EQ(kCapacity, Put(variant, input.data(), input.size()));
++        const size_t before = ufifo_atomic_load_acquire(writer_->kfifo.in);
++        EXPECT_EQ(-EMSGSIZE, Put(variant, oversized.data(), oversized.size()));
++        EXPECT_EQ(EMSGSIZE, errno);
++        EXPECT_EQ(-EAGAIN, ufifo_put(writer_, input.data(), 1));
++        EXPECT_EQ(EAGAIN, errno);
++        EXPECT_EQ(before, ufifo_atomic_load_acquire(writer_->kfifo.in));
++        std::array<uint8_t, kCapacity> output{};
++        ASSERT_EQ(kCapacity, ufifo_get(reader_, output.data(), output.size()));
++        EXPECT_EQ(input, output);
++    }
++}
++
++TEST_P(UfifoPrecheckedWriteTest, FullQueueAllowsZeroLengthWithoutIndexAdvance)
++{
++    for (const auto variant : kPutVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        auto input = kInput;
++        ASSERT_EQ(kCapacity, Put(variant, input.data(), input.size()));
++        const size_t before = ufifo_atomic_load_acquire(writer_->kfifo.in);
++        EXPECT_EQ(0, Put(variant, input.data(), 0));
++        EXPECT_EQ(before, ufifo_atomic_load_acquire(writer_->kfifo.in));
++        std::array<uint8_t, kCapacity> output{};
++        ASSERT_EQ(kCapacity, ufifo_get(reader_, output.data(), output.size()));
++        EXPECT_EQ(input, output);
++    }
++}
++
++TEST_P(UfifoPrecheckedWriteTest, IndexWrapPreservesExactWrite)
++{
++    for (const auto variant : kPutVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        constexpr size_t start = SIZE_MAX - 2;
++        ufifo_atomic_store_relaxed(writer_->kfifo.in, start);
++        ufifo_atomic_store_relaxed(reader_->kfifo.out, start);
++        ufifo_atomic_store_relaxed(&writer_->ctrl->cached_min_out, start);
++        auto input = kInput;
++        ASSERT_EQ(kCapacity, Put(variant, input.data(), input.size()));
++        EXPECT_EQ(start + kCapacity, ufifo_atomic_load_acquire(writer_->kfifo.in));
++        std::array<uint8_t, kCapacity> output{};
++        ASSERT_EQ(kCapacity, ufifo_get(reader_, output.data(), output.size()));
++        EXPECT_EQ(input, output);
++        EXPECT_EQ(start + kCapacity, ufifo_atomic_load_acquire(reader_->kfifo.out));
++    }
++}
++
++TEST_P(UfifoPrecheckedWriteTest, SharedDuplexRetainsLocalClampWhenCacheIsAhead)
++{
++    if (std::get<0>(GetParam()) != UFIFO_DATA_SHARED || std::get<2>(GetParam()) != UFIFO_ROLE_DUPLEX)
++        GTEST_SKIP() << "Only shared duplex uses a distinct local write-capacity cursor";
++    constexpr size_t kUnreadBytes = 4;
++    constexpr size_t kCachedOut = 2;
++    constexpr size_t kRequested = kUnreadBytes + 1;
++    constexpr size_t kWritable = kCapacity - kUnreadBytes;
++    constexpr uint8_t kWrittenByte = 0xaa;
++    for (const auto variant : kPutVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        memcpy(writer_->shm_mem, kInput.data(), kUnreadBytes);
++        ufifo_atomic_store_release(writer_->kfifo.in, kUnreadBytes);
++        ufifo_atomic_store_release(&writer_->ctrl->cached_min_out, kCachedOut);
++        std::array<uint8_t, kRequested> input{};
++        input.fill(kWrittenByte);
++        ASSERT_EQ(kWritable, Put(variant, input.data(), input.size()));
++        EXPECT_EQ(kCapacity, ufifo_atomic_load_acquire(writer_->kfifo.in));
++        std::array<uint8_t, kCapacity> output{};
++        ASSERT_EQ(kCapacity, ufifo_get(reader_, output.data(), output.size()));
++        EXPECT_EQ(0, memcmp(kInput.data(), output.data(), kUnreadBytes));
++        EXPECT_EQ(0, memcmp(input.data(), output.data() + kUnreadBytes, kWritable));
++    }
++}
++
++INSTANTIATE_TEST_SUITE_P(ModesLocksAndRoles, UfifoPrecheckedWriteTest,
++    ::testing::Combine(::testing::Values(UFIFO_DATA_SOLE, UFIFO_DATA_SHARED),
++                       ::testing::Values(UFIFO_LOCK_NONE, UFIFO_LOCK_THREAD, UFIFO_LOCK_PROCESS),
++                       ::testing::Values(UFIFO_ROLE_PRODUCER, UFIFO_ROLE_DUPLEX)));
++} // namespace
+diff --git a/test/data/ufifo_read_cursor_test.cpp b/test/data/ufifo_read_cursor_test.cpp
+new file mode 100644
+index 0000000..d9e90ce
+--- /dev/null
++++ b/test/data/ufifo_read_cursor_test.cpp
+@@ -0,0 +1,171 @@
++#include "ufifo_test_support.hpp"
++
++#include <array>
++#include <tuple>
++
++namespace {
++using Configuration = std::tuple<ufifo_data_mode_e, ufifo_lock_e, ufifo_role_e>;
++constexpr size_t kCapacity = 8;
++constexpr uint8_t kSentinel = 0xa5;
++constexpr std::array<uint8_t, kCapacity> kInput{0, 1, 2, 3, 4, 5, 6, 7};
++enum class ReadVariant { Nonblocking, Blocking, Timed };
++constexpr std::array<ReadVariant, 3> kReadVariants{
++    ReadVariant::Nonblocking, ReadVariant::Blocking, ReadVariant::Timed};
++
++size_t FailingReadHook(uint8_t *, size_t, uint8_t *, void *)
++{
++    return 0;
++}
++
++class UfifoReadCursorTest : public ::testing::TestWithParam<Configuration> {
++  protected:
++    void SetUp() override
++    {
++        ufifo_init_t init{};
++        init.opt = UFIFO_OPT_ALLOC;
++        init.role = std::get<2>(GetParam());
++        init.alloc.size = kCapacity;
++        init.alloc.force = 1;
++        init.alloc.max_users = 1;
++        init.alloc.data_mode = std::get<0>(GetParam());
++        init.alloc.lock = std::get<1>(GetParam());
++        const auto name = GenerateName("read_cursor");
++        ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &writer_));
++        reader_ = writer_;
++        if (init.role == UFIFO_ROLE_DUPLEX)
++            return;
++        init.opt = UFIFO_OPT_ATTACH;
++        init.role = UFIFO_ROLE_CONSUMER;
++        reader_ = nullptr;
++        ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &reader_));
++    }
++
++    void TearDown() override
++    {
++        if (reader_ && reader_ != writer_) {
++            EXPECT_EQ(0, ufifo_close(reader_));
++        }
++        if (writer_) {
++            EXPECT_EQ(0, ufifo_destroy(writer_));
++        }
++    }
++
++    ssize_t Read(ReadVariant variant, void *data, size_t length)
++    {
++        if (variant == ReadVariant::Nonblocking)
++            return ufifo_get(reader_, data, length);
++        if (variant == ReadVariant::Blocking)
++            return ufifo_get_block(reader_, data, length);
++        return ufifo_get_timeout(reader_, data, length, 1000);
++    }
++
++    ufifo_t *writer_ = nullptr;
++    ufifo_t *reader_ = nullptr;
++};
++
++TEST_P(UfifoReadCursorTest, ShortReadCrossesRingTailAndPreservesOutputGuards)
++{
++    for (const auto variant : kReadVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        auto input = kInput;
++        std::array<uint8_t, kCapacity + 2> output{};
++        ASSERT_EQ(5, ufifo_put(writer_, input.data(), 5));
++        ASSERT_EQ(5, Read(variant, output.data(), 5));
++        ASSERT_EQ(4, ufifo_put(writer_, input.data(), 4));
++        output.fill(kSentinel);
++        auto expected = output;
++        memcpy(expected.data() + 1, input.data(), 4);
++        EXPECT_EQ(4, ufifo_peek(reader_, output.data() + 1, kCapacity));
++        EXPECT_EQ(expected, output);
++        EXPECT_EQ(5U, ufifo_atomic_load_relaxed(reader_->kfifo.out));
++        output.fill(kSentinel);
++        EXPECT_EQ(4, Read(variant, output.data() + 1, kCapacity));
++        EXPECT_EQ(expected, output);
++        EXPECT_EQ(9U, ufifo_atomic_load_relaxed(reader_->kfifo.out));
++    }
++}
++
++TEST_P(UfifoReadCursorTest, ExactReadPreservesIndexWrap)
++{
++    for (const auto variant : kReadVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        constexpr size_t start = SIZE_MAX - 2;
++        ufifo_atomic_store_relaxed(writer_->kfifo.in, start);
++        ufifo_atomic_store_relaxed(reader_->kfifo.out, start);
++        ufifo_atomic_store_relaxed(&writer_->ctrl->cached_min_out, start);
++        auto input = kInput;
++        ASSERT_EQ(kCapacity, ufifo_put(writer_, input.data(), input.size()));
++        std::array<uint8_t, kCapacity> output{};
++        ASSERT_EQ(kCapacity, Read(variant, output.data(), output.size()));
++        EXPECT_EQ(input, output);
++        EXPECT_EQ(start + kCapacity, ufifo_atomic_load_relaxed(reader_->kfifo.out));
++    }
++}
++
++TEST_P(UfifoReadCursorTest, NonemptyZeroLengthReadKeepsCursorAndOutput)
++{
++    for (const auto variant : kReadVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        auto input = kInput;
++        ASSERT_EQ(3, ufifo_put(writer_, input.data(), 3));
++        std::array<uint8_t, kCapacity> output{};
++        output.fill(kSentinel);
++        const auto before = output;
++        EXPECT_EQ(0, Read(variant, output.data(), 0));
++        EXPECT_EQ(before, output);
++        EXPECT_EQ(0U, ufifo_atomic_load_relaxed(reader_->kfifo.out));
++        ASSERT_EQ(3, Read(variant, output.data(), output.size()));
++        EXPECT_EQ(0, memcmp(input.data(), output.data(), 3));
++    }
++}
++
++TEST_P(UfifoReadCursorTest, EmptyFailuresPreserveOutputAndAllowRetry)
++{
++    for (const auto variant : kReadVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        std::array<uint8_t, kCapacity> output{};
++        output.fill(kSentinel);
++        const auto before = output;
++        EXPECT_EQ(-EAGAIN, ufifo_get(reader_, output.data(), output.size()));
++        EXPECT_EQ(EAGAIN, errno);
++        EXPECT_EQ(-ETIMEDOUT, ufifo_get_timeout(reader_, output.data(), output.size(), 0));
++        EXPECT_EQ(ETIMEDOUT, errno);
++        EXPECT_EQ(before, output);
++        EXPECT_EQ(0U, ufifo_atomic_load_relaxed(reader_->kfifo.out));
++        auto input = kInput;
++        ASSERT_EQ(3, ufifo_put(writer_, input.data(), 3));
++        ASSERT_EQ(3, Read(variant, output.data(), output.size()));
++        EXPECT_EQ(0, memcmp(input.data(), output.data(), 3));
++    }
++}
++
++TEST_P(UfifoReadCursorTest, FailedReadHookDoesNotPublishConsumption)
++{
++    for (const auto variant : kReadVariants) {
++        SCOPED_TRACE(static_cast<int>(variant));
++        ASSERT_EQ(0, ufifo_reset(writer_));
++        auto input = kInput;
++        ASSERT_EQ(3, ufifo_put(writer_, input.data(), 3));
++        std::array<uint8_t, kCapacity> output{};
++        output.fill(kSentinel);
++        const auto before = output;
++        reader_->hook.recget = FailingReadHook;
++        EXPECT_EQ(-EIO, Read(variant, output.data(), output.size()));
++        EXPECT_EQ(EIO, errno);
++        EXPECT_EQ(before, output);
++        EXPECT_EQ(0U, ufifo_atomic_load_relaxed(reader_->kfifo.out));
++        reader_->hook.recget = nullptr;
++        ASSERT_EQ(3, Read(variant, output.data(), output.size()));
++        EXPECT_EQ(0, memcmp(input.data(), output.data(), 3));
++    }
++}
++
++INSTANTIATE_TEST_SUITE_P(ModesLocksAndRoles, UfifoReadCursorTest,
++    ::testing::Combine(::testing::Values(UFIFO_DATA_SOLE, UFIFO_DATA_SHARED),
++                       ::testing::Values(UFIFO_LOCK_NONE, UFIFO_LOCK_THREAD, UFIFO_LOCK_PROCESS),
++                       ::testing::Values(UFIFO_ROLE_PRODUCER, UFIFO_ROLE_DUPLEX)));
++} // namespace
