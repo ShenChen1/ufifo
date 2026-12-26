@@ -104,10 +104,10 @@ TEST_P(UfifoPredicateTest, IndexWrapPreservesCapacityAndReadiness)
     EXPECT_EQ(kPredicateCapacity, __ufifo_tx_available_fast(fifo_));
 }
 
-TEST_P(UfifoPredicateTest, SharedCapacityReadDoesNotRefreshCachedMinimum)
+class UfifoSharedPredicateTest : public UfifoPredicateTest {};
+
+TEST_P(UfifoSharedPredicateTest, SharedCapacityReadDoesNotRefreshCachedMinimum)
 {
-    if (GetParam() != UFIFO_DATA_SHARED)
-        GTEST_SKIP() << "Cached minimum is only a shared-mode predicate";
     ufifo_init_t attach = {};
     attach.opt = UFIFO_OPT_ATTACH;
     ufifo_t *reader = nullptr;
@@ -116,15 +116,22 @@ TEST_P(UfifoPredicateTest, SharedCapacityReadDoesNotRefreshCachedMinimum)
     char data[12] = {};
     ASSERT_EQ(static_cast<ssize_t>(sizeof(data)), ufifo_put(fifo_, data, sizeof(data)));
     ASSERT_EQ(static_cast<ssize_t>(sizeof(data)), ufifo_get(fifo_, data, sizeof(data)));
+    auto *tx = __ufifo_tx_wait_word(fifo_);
+    const uint32_t armed = __ufifo_wait_arm(tx);
+    EXPECT_FALSE(__ufifo_refresh_shared_capacity(fifo_));
+    EXPECT_EQ(armed, ufifo_atomic_load_acquire(tx));
+
     ufifo_atomic_store_release(reader->kfifo.out, sizeof(data));
-    __ufifo_wait_arm(__ufifo_tx_wait_word(fifo_));
     EXPECT_EQ(kPredicateCapacity - sizeof(data), __ufifo_tx_available_fast(fifo_));
     EXPECT_EQ(kPredicateCapacity - sizeof(data), __ufifo_tx_available_after_arm(fifo_));
     EXPECT_EQ(0U, ufifo_atomic_load_acquire(&fifo_->ctrl->cached_min_out));
-    EXPECT_TRUE(__ufifo_update_cached_min_out(fifo_));
+    EXPECT_EQ(armed, ufifo_atomic_load_acquire(tx));
+    EXPECT_TRUE(__ufifo_refresh_shared_capacity(fifo_));
+    EXPECT_EQ(armed + 1U, ufifo_atomic_load_acquire(tx));
     EXPECT_EQ(kPredicateCapacity, __ufifo_tx_available_fast(fifo_));
 }
 
 INSTANTIATE_TEST_SUITE_P(Modes, UfifoPredicateTest, ::testing::Values(UFIFO_DATA_SOLE, UFIFO_DATA_SHARED));
+INSTANTIATE_TEST_SUITE_P(Modes, UfifoSharedPredicateTest, ::testing::Values(UFIFO_DATA_SHARED));
 
 } // namespace

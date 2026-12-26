@@ -89,8 +89,8 @@ static void __ufifo_unregister(ufifo_t *handle)
     __ufifo_ofd_unlock(handle->shm_fd, handle->user_id);
     ctrl->num_users--;
     handle->registered = false;
-    if (__ufifo_update_cached_min_out(handle))
-        __ufifo_notify_writers(handle);
+    if (__ufifo_is_shared(handle))
+        __ufifo_refresh_shared_capacity(handle);
 }
 
 static void __ufifo_hook_init(ufifo_t *handle, const ufifo_hook_t *hook)
@@ -220,14 +220,12 @@ static int __ufifo_configure_data(ufifo_t *handle, bool initialize)
     handle->is_shared = handle->ctrl->data_mode == UFIFO_DATA_SHARED;
     handle->lock_type = handle->ctrl->lock;
     handle->kfifo.in = &handle->ctrl->in;
-    if (handle->role_type == UFIFO_ROLE_PRODUCER) {
-        if (handle->is_shared)
-            handle->kfifo.out = &handle->ctrl->cached_min_out;
-        else
-            handle->kfifo.out = &handle->ctrl->users[handle->ctrl->max_users].out;
-    } else {
-        handle->kfifo.out = &__ufifo_rx_ctrl(handle)->out;
-    }
+    if (!handle->is_shared)
+        handle->kfifo.out = &handle->ctrl->users[handle->ctrl->max_users].out;
+    else if (handle->role_type == UFIFO_ROLE_PRODUCER)
+        handle->kfifo.out = &handle->ctrl->cached_min_out;
+    else
+        handle->kfifo.out = &handle->ctrl->users[handle->user_id].out;
     if (initialize)
         return kfifo_init(&handle->kfifo, handle->shm_size);
     handle->kfifo.mask = handle->ctrl->mask;
@@ -254,8 +252,8 @@ static int __ufifo_register_handle(ufifo_t *handle, bool initialize)
         ret = __ufifo_configure_data(handle, initialize);
         if (ret < 0)
             __ufifo_unregister(handle);
-        else if (__ufifo_is_shared(handle) && __ufifo_update_cached_min_out(handle))
-            __ufifo_notify_writers(handle);
+        else if (__ufifo_is_shared(handle))
+            __ufifo_refresh_shared_capacity(handle);
     }
     const int unlock_ret = __ufifo_ctrl_unlock(handle);
     return ret < 0 ? ret : unlock_ret;

@@ -364,6 +364,40 @@ TEST_P(UfifoWaitProtocolTest, OperationUnlocksReacquiredLockAfterInterruption)
         script_.events);
 }
 
+class UfifoSharedCapacityProtocolTest : public UfifoWaitProtocolTest {};
+
+TEST_P(UfifoSharedCapacityProtocolTest, SharedRefreshPublishesCapacityBeforeArming)
+{
+    ufifo_atomic_store_release(&ctrl_->users[0].out, kRequestedSpace);
+    ufifo_atomic_store_relaxed(script_.word, 41U);
+    EXPECT_EQ(0, Run());
+    ExpectReady();
+    EXPECT_EQ(kRequestedSpace, ufifo_atomic_load_acquire(&ctrl_->cached_min_out));
+    EXPECT_EQ(42U, ufifo_atomic_load_acquire(script_.word));
+    EXPECT_TRUE(script_.events.empty());
+}
+
+TEST_P(UfifoSharedCapacityProtocolTest, ReadySharedCapacityDoesNotRunMaintenance)
+{
+    ufifo_atomic_store_release(&ctrl_->users[0].out, kRequestedSpace * 2);
+    ufifo_atomic_store_release(&ctrl_->cached_min_out, kRequestedSpace);
+    EXPECT_EQ(0, Run());
+    ExpectReady();
+    EXPECT_EQ(kRequestedSpace, ufifo_atomic_load_acquire(&ctrl_->cached_min_out));
+    EXPECT_EQ(40U, ufifo_atomic_load_acquire(script_.word));
+    EXPECT_TRUE(script_.events.empty());
+}
+
+TEST_P(UfifoSharedCapacityProtocolTest, InsufficientSharedRefreshStillReturnsEagain)
+{
+    ufifo_atomic_store_release(&ctrl_->users[0].out, kRequestedSpace - 1);
+    EXPECT_EQ(-EAGAIN, __ufifo_wait_for_space(&handle_, kRequestedSpace, UFIFO_WAIT_NONE, nullptr, &result_));
+    ExpectError(EAGAIN, true);
+    EXPECT_EQ(kRequestedSpace - 1, ufifo_atomic_load_acquire(&ctrl_->cached_min_out));
+    EXPECT_EQ(40U, ufifo_atomic_load_acquire(script_.word));
+    EXPECT_TRUE(script_.events.empty());
+}
+
 class UfifoSharedWriterTest : public UfifoWaitProtocolTest {
   protected:
     void SetUp() override
@@ -448,6 +482,7 @@ INSTANTIATE_TEST_SUITE_P(Nonblocking, UfifoNonblockingOperationTest,
 INSTANTIATE_TEST_SUITE_P(Peek, UfifoPeekOperationTest,
                          ::testing::Combine(::testing::Values(Direction::Rx), kWaitTypes), WaitName);
 INSTANTIATE_TEST_SUITE_P(SharedTx, UfifoSharedWriterTest, kSharedTx);
+INSTANTIATE_TEST_SUITE_P(DirectionsAndWaitTypes, UfifoSharedCapacityProtocolTest, kSharedTx, WaitName);
 INSTANTIATE_TEST_SUITE_P(DirectionsAndWaitTypes, UfifoWaitProtocolTest, ::testing::Combine(kDirections, kWaitTypes),
                          WaitName);
 

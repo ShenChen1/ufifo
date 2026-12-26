@@ -130,11 +130,26 @@ TEST_P(UfifoWaitPolicyTest, ProducerResetPublishesCapacity)
     CheckPublisherWakesWriter(CapacityPublisher::Reset);
 }
 
-TEST_P(UfifoWaitPolicyTest, SharedReaderClosePublishesCapacity)
+class UfifoSharedWaitPolicyTest : public UfifoWaitPolicyTest {};
+
+TEST_P(UfifoSharedWaitPolicyTest, SharedReaderClosePublishesCapacity)
 {
-    if (std::get<0>(GetParam()) == UFIFO_DATA_SOLE)
-        GTEST_SKIP() << "Closing a sole reader does not consume queued data";
     CheckPublisherWakesWriter(CapacityPublisher::Close);
+}
+
+TEST_P(UfifoWaitPolicyTest, LastReaderCloseReleasesOnlySharedCapacity)
+{
+    ASSERT_EQ(kCapacity, FillBuffer());
+    auto *tx = __ufifo_tx_wait_word(producer_);
+    const uint32_t armed = __ufifo_wait_arm(tx);
+    ASSERT_EQ(0, PublishCapacity(CapacityPublisher::Close));
+
+    const bool shared = std::get<0>(GetParam()) == UFIFO_DATA_SHARED;
+    EXPECT_EQ(shared ? kCapacity : 0U, ufifo_atomic_load_acquire(&producer_->ctrl->cached_min_out));
+    EXPECT_EQ(shared ? armed + 1U : armed, ufifo_atomic_load_acquire(tx));
+    EXPECT_EQ(shared ? 0U : kCapacity, ufifo_len(producer_));
+    char value = 'x';
+    EXPECT_EQ(shared ? 1 : -EAGAIN, ufifo_put(producer_, &value, 1));
 }
 
 TEST_P(UfifoWaitPolicyTest, NotificationWithoutCapacityCannotCompleteWrite)
@@ -156,9 +171,10 @@ TEST_P(UfifoWaitPolicyTest, NotificationWithoutCapacityCannotCompleteWrite)
     EXPECT_EQ('a', value);
 }
 
-INSTANTIATE_TEST_SUITE_P(ModesAndLocks,
-                         UfifoWaitPolicyTest,
-                         ::testing::Combine(::testing::Values(UFIFO_DATA_SOLE, UFIFO_DATA_SHARED),
-                                            ::testing::Values(UFIFO_LOCK_NONE, UFIFO_LOCK_THREAD, UFIFO_LOCK_PROCESS)));
+const auto kLocks = ::testing::Values(UFIFO_LOCK_NONE, UFIFO_LOCK_THREAD, UFIFO_LOCK_PROCESS);
+INSTANTIATE_TEST_SUITE_P(ModesAndLocks, UfifoWaitPolicyTest,
+                         ::testing::Combine(::testing::Values(UFIFO_DATA_SOLE, UFIFO_DATA_SHARED), kLocks));
+INSTANTIATE_TEST_SUITE_P(ModesAndLocks, UfifoSharedWaitPolicyTest,
+                         ::testing::Combine(::testing::Values(UFIFO_DATA_SHARED), kLocks));
 
 } // namespace

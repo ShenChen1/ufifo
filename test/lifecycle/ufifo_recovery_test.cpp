@@ -9,6 +9,21 @@ class UfifoReapTest : public ::testing::Test {
         name = GenerateName("reap_test");
     }
 
+    void LeaveDeadSlot(const ufifo_init_t &attach)
+    {
+        const pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            ufifo_t *late = nullptr;
+            _exit(ufifo_open(name.c_str(), &attach, &late) == 0 ? 0 : 1);
+        }
+        ChildProcess child(pid);
+        int status = 0;
+        ASSERT_EQ(0, child.WaitUntil(TestDeadline(TEST_PROCESS_TIMEOUT), &status));
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(0, WEXITSTATUS(status));
+    }
+
     void TearDown() override
     {
         shm_unlink(name.c_str());
@@ -28,28 +43,60 @@ TEST_F(UfifoReapTest, ReapDeadUserOnRegister)
     ufifo_t *fifo1 = nullptr;
     ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &fifo1));
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        ufifo_init_t attach_init = {};
-        attach_init.opt = UFIFO_OPT_ATTACH;
-        ufifo_t *fifo_child = nullptr;
-        _exit(ufifo_open(name.c_str(), &attach_init, &fifo_child) == 0 ? 0 : 1);
-    }
-
-    ASSERT_GT(pid, 0);
-    ChildProcess child(pid);
-    int status = 0;
-    TestDeadline child_deadline(TEST_PROCESS_TIMEOUT);
-    ASSERT_EQ(0, child.WaitUntil(child_deadline, &status));
-    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-
-    ufifo_t *fifo2 = nullptr;
     ufifo_init_t attach_init = {};
     attach_init.opt = UFIFO_OPT_ATTACH;
+    ASSERT_NO_FATAL_FAILURE(LeaveDeadSlot(attach_init));
+
+    ufifo_t *fifo2 = nullptr;
     ASSERT_EQ(0, ufifo_open(name.c_str(), &attach_init, &fifo2));
 
     EXPECT_EQ(0, ufifo_close(fifo2));
     EXPECT_EQ(0, ufifo_destroy(fifo1));
+}
+
+TEST_F(UfifoReapTest, NoLockWriterDefersReapingUntilRefreshedSpaceIsInsufficient)
+{
+    constexpr size_t kCapacity = 8;
+    constexpr size_t kHalf = kCapacity / 2;
+    ufifo_init_t init{};
+    init.opt = UFIFO_OPT_ALLOC;
+    init.role = UFIFO_ROLE_PRODUCER;
+    init.alloc.size = kCapacity;
+    init.alloc.force = 1;
+    init.alloc.max_users = 2;
+    init.alloc.data_mode = UFIFO_DATA_SHARED;
+    init.alloc.lock = UFIFO_LOCK_NONE;
+    ufifo_t *writer = nullptr;
+    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &writer));
+    std::unique_ptr<ufifo_t, decltype(&ufifo_destroy)> owner(writer, ufifo_destroy);
+
+    init.opt = UFIFO_OPT_ATTACH;
+    init.role = UFIFO_ROLE_CONSUMER;
+    ufifo_t *reader = nullptr;
+    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &reader));
+    std::unique_ptr<ufifo_t, decltype(&ufifo_close)> live(reader, ufifo_close);
+    char data[] = "abcdefghijklm";
+    ASSERT_EQ(kHalf, ufifo_put(writer, data, kHalf));
+    ASSERT_NO_FATAL_FAILURE(LeaveDeadSlot(init));
+    ASSERT_EQ(2U, writer->ctrl->num_users);
+
+    ASSERT_EQ(kHalf, ufifo_put(writer, data + kHalf, kHalf));
+    char output[kCapacity]{};
+    constexpr size_t kConsumed = kHalf + 1;
+    ASSERT_EQ(kConsumed, ufifo_peek(reader, output, kConsumed));
+    // Model an out publication before the reader refreshes the shared minimum.
+    ufifo_atomic_store_release(reader->kfifo.out, kConsumed);
+    ASSERT_EQ(0, memcmp(output, data, kConsumed));
+    ASSERT_EQ(kCapacity, ufifo_len(writer));
+    ASSERT_EQ(kHalf, ufifo_put(writer, data + kCapacity, kHalf));
+    EXPECT_EQ(2U, writer->ctrl->num_users);
+    EXPECT_EQ(kHalf, ufifo_atomic_load_acquire(&writer->ctrl->cached_min_out));
+
+    ASSERT_EQ(1, ufifo_put_timeout(writer, data + kCapacity + kHalf, 1, 0));
+    EXPECT_EQ(1U, writer->ctrl->num_users);
+    EXPECT_EQ(-EAGAIN, ufifo_put(writer, data, 1));
+    ASSERT_EQ(kCapacity, ufifo_get(reader, output, kCapacity));
+    EXPECT_EQ(0, memcmp(output, data + kConsumed, kCapacity));
 }
 
 TEST_F(UfifoReapTest, ReapDeadUserOnPut)

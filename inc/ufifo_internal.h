@@ -126,18 +126,6 @@ static inline bool __ufifo_is_shared(ufifo_t *handle)
 {
     return handle->is_shared;
 }
-static inline size_t __ufifo_rx_slot_id(ufifo_t *handle)
-{
-    return __ufifo_is_shared(handle) ? handle->user_id : handle->ctrl->max_users;
-}
-static inline size_t __ufifo_rx_slot_count(ufifo_t *handle)
-{
-    return handle->ctrl->max_users + (__ufifo_is_shared(handle) ? 0U : 1U);
-}
-static inline ufifo_sub_ctrl_t *__ufifo_rx_ctrl(ufifo_t *handle)
-{
-    return &handle->ctrl->users[__ufifo_rx_slot_id(handle)];
-}
 static inline ufifo_atomic_uint32_t *__ufifo_rx_wait_word(ufifo_t *handle)
 {
     return &handle->ctrl->rx_wait.value;
@@ -155,15 +143,7 @@ bool __ufifo_update_cached_min_out(ufifo_t *handle);
 /* Caller must hold data_mutex unless the FIFO uses UFIFO_LOCK_NONE. */
 void __ufifo_reset_data_locked(ufifo_t *handle);
 
-/*
- * Notify blocked writers that write-space may be available.
- * Must be called after any operation that may increase available buffer capacity:
- *   - reader consumes data (get / skip / oldest / newest)
- *   - reader unregisters (close)
- *   - dead reader reaped
- *   - FIFO reset
- * Advances and wakes only when the shared TX word is armed.
- */
+/* Publish the capacity change before checking the TX epoch. */
 static inline void __ufifo_notify_writers(ufifo_t *handle)
 {
     __ufifo_wait_notify(__ufifo_tx_wait_word(handle));

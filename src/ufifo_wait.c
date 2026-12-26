@@ -19,9 +19,9 @@ static int __ufifo_wait_on_word(ufifo_t *handle,
     return ret;
 }
 
-static int __ufifo_try_reap_dead_readers(ufifo_t *handle)
+static void __ufifo_try_reap_dead_readers(ufifo_t *handle)
 {
-    int cleaned = 0;
+    bool cleaned = false;
 
     for (size_t i = 0; i < handle->ctrl->max_users; i++) {
         if (i == handle->user_id || !ufifo_atomic_load_acquire(&handle->ctrl->users[i].active))
@@ -32,28 +32,36 @@ static int __ufifo_try_reap_dead_readers(ufifo_t *handle)
         int ret = __ufifo_ctrl_lock(handle);
         if (ret < 0)
             continue;
-        if (__ufifo_reap_dead_user(handle, i)) {
-            cleaned = 1;
-        }
+        if (__ufifo_reap_dead_user(handle, i))
+            cleaned = true;
         if (__ufifo_ctrl_unlock(handle) < 0)
-            return cleaned;
+            break;
     }
 
-    if (cleaned && __ufifo_update_cached_min_out(handle))
-        __ufifo_notify_writers(handle);
-    return cleaned;
+    if (cleaned)
+        __ufifo_refresh_shared_capacity(handle);
 }
 
-static size_t __ufifo_refresh_write_space(ufifo_t *handle, size_t size)
+/* Keep SHARED maintenance out of the ready/SOLE capacity-check path. */
+static __attribute__((noinline)) size_t __ufifo_refresh_shared_write_space(ufifo_t *handle, size_t size)
 {
-    size_t len = __ufifo_tx_available_fast(handle);
+    __ufifo_refresh_shared_capacity(handle);
+    if (handle->lock_type == UFIFO_LOCK_NONE) {
+        const size_t available = __ufifo_tx_available_fast(handle);
+        if (available >= size)
+            return available;
+    }
+    __ufifo_try_reap_dead_readers(handle);
+    return __ufifo_tx_available_fast(handle);
+}
+
+static inline size_t __ufifo_refresh_write_space(ufifo_t *handle, size_t size)
+{
+    const size_t len = __ufifo_tx_available_fast(handle);
 
     if (len >= size || !__ufifo_is_shared(handle))
         return len;
-    if (__ufifo_update_cached_min_out(handle))
-        __ufifo_notify_writers(handle);
-    __ufifo_try_reap_dead_readers(handle);
-    return __ufifo_tx_available_fast(handle);
+    return __ufifo_refresh_shared_write_space(handle, size);
 }
 
 static inline int __ufifo_finish_wait(ufifo_wait_result_t *result, size_t len, int ret)
