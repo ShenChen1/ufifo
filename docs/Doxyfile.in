@@ -8,6 +8,7 @@ GENERATE_MAN           = NO
 GENERATE_RTF           = NO
 GENERATE_XML           = NO
 GENERATE_HTML          = YES
+HAVE_DOT               = @DOXYGEN_DOT_FOUND@
 HTML_OUTPUT            = html
 EXTRACT_ALL            = YES
 EXTRACT_PRIVATE        = NO
