@@ -55,3 +55,5 @@ ctest --test-dir build/asan --output-on-failure
 
 若 ptrace 环境无法使用 LeakSanitizer，构建自动发现和执行测试时都需设置 `ASAN_OPTIONS=detect_leaks=0`，并记录未做泄漏检测。
 GCC TSan 对原子栅栏建模有限，也无法证明跨进程同步正确。交叉构建、模拟执行和目标机原生运行应分别报告。
+
+ARM64 目标机使用 [P9 原生验收入口](../docs/stability/p9.md)。`UfifoArm64Test.Runner` 是脚本的离线自测，不能充当原生运行结果。

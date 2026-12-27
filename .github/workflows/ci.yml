@@ -32,7 +32,17 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(nproc)"
       - name: Run the complete suite
+        if: matrix.arch != 'aarch64'
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 300
+      - name: Run the complete suite and native ARM64 checks
+        if: matrix.arch == 'aarch64'
+        run: bash test/stability/arm64.sh build build/arm64-evidence 1
+      - name: Save ARM64 verification records
+        if: always() && matrix.arch == 'aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-evidence
+          path: build/arm64-evidence/
 
   coverage:
     name: Code Coverage
