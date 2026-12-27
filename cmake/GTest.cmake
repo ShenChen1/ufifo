@@ -79,6 +79,13 @@ if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
 endif()
 
 include(Stability)
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    add_test(NAME UfifoRegistrationTest.ExitDuringRegister COMMAND ufifo_registration_test register)
+    add_test(NAME UfifoRegistrationTest.ExitDuringUnregister COMMAND ufifo_registration_test unregister)
+    add_test(NAME UfifoRegistrationTest.LastInheritedReference COMMAND ufifo_registration_test inherited)
+    set_tests_properties(UfifoRegistrationTest.ExitDuringRegister UfifoRegistrationTest.ExitDuringUnregister
+        UfifoRegistrationTest.LastInheritedReference PROPERTIES TIMEOUT 10 LABELS "functional;quick;lifecycle;protocol")
+endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)

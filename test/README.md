@@ -19,7 +19,7 @@ ctest --test-dir build/tests -L quick --output-on-failure --no-tests=error
 | 数据语义 | `-L data` | 单句柄、字节流、记录、标签、短拷贝、共享游标、回绕 |
 | 等待 | `-L wait` | 谓词、等待字、容量发布、真实 futex 集成、等待协议替身 |
 | 并发拓扑 | `-L concurrency` | SPSC、SPMC、MPSC、MPMC 和丢唤醒压力 |
-| 生命周期 | `-L lifecycle` | 登记、代际、fork、死亡回收、互斥锁恢复与锁替身 |
+| 生命周期 | `-L lifecycle` | 登记、代际、fork、死亡回收、互斥锁恢复与锁替身，含 [P10 持锁退出和继承引用](../docs/stability/p10.md) |
 | 只看链接替身 | `-L protocol` | 隔离的等待协议、读者登记和数据锁测试，检查交错、超时和错误路径 |
 | 跨进程短测 | `-L process` | [P3 广播、损坏检测与停滞回收](../docs/stability/p3.md)，[P5 持续写入与动态接入](../docs/stability/p5.md)，[P6 读者异常死亡与槽位回收](../docs/stability/p6.md)，[P8 多配置矩阵](../docs/stability/p8.md) |
 | 测试工具自检 | `-L tools` | 同步工具、CMake、微基准统计、广播脚本和 [P7 资源监测](../docs/stability/p7.md)的离线自测 |
