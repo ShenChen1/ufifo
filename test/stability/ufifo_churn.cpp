@@ -7,8 +7,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <random>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -22,12 +25,17 @@ using Message = std::array<uint64_t, 3>;
 constexpr size_t kRingBytes = 512;
 constexpr size_t kCapacity = kRingBytes / sizeof(Message);
 constexpr size_t kReaders = 2;
+constexpr size_t kMinLead = 2;
+static_assert(kCapacity > kMinLead, "the resident needs a backlog after the retry");
 static_assert(kRingBytes % sizeof(Message) != 0, "messages must cross the ring boundary");
 constexpr long kTimeoutMs = std::chrono::milliseconds(TEST_PROCESS_TIMEOUT).count();
 constexpr long kMaxSeconds = 86400;
 constexpr unsigned kStopInterval = 64;
 constexpr auto kReportPeriod = std::chrono::minutes(1);
+constexpr auto kDeathPairPeriod = std::chrono::milliseconds(250);
+constexpr unsigned kSeed = 20261227;
 constexpr char kReady = 'R';
+constexpr char kDrainedPrefix = 'D';
 volatile sig_atomic_t interrupted;
 
 void Cancel(int signal)
@@ -90,18 +98,24 @@ bool Follow(ufifo_t *reader, TestPipe &ready)
     }
 }
 
-ChildProcess Start(const char *name, ufifo_role_e role, TestPipe &pipe)
+pid_t ForkWithPipe(TestPipe &pipe)
 {
     const int created = TestPipe::Create(&pipe);
     if (created) {
         Fail("pipe", created);
-        return ChildProcess();
+        return -1;
     }
     const pid_t pid = fork();
-    if (pid < 0) {
+    if (pid < 0)
         Fail("fork", errno);
+    return pid;
+}
+
+ChildProcess Start(const char *name, ufifo_role_e role, TestPipe &pipe)
+{
+    const pid_t pid = ForkWithPipe(pipe);
+    if (pid < 0)
         return ChildProcess();
-    }
     const bool writer = role == UFIFO_ROLE_PRODUCER;
     // The resident sends READY to the parent. The writer waits for EOF from the parent.
     const bool sends = pid == 0 ? !writer : writer;
@@ -199,11 +213,17 @@ bool RejectExtraReader(const char *name, const ufifo_init_t &init)
     return Fail("reader-limit", rc);
 }
 
-bool Visit(ufifo_t *owner, const char *name, bool pressure)
+ufifo_init_t ReaderOptions()
 {
     ufifo_init_t init{};
     init.opt = UFIFO_OPT_ATTACH;
     init.role = UFIFO_ROLE_CONSUMER;
+    return init;
+}
+
+bool Visit(ufifo_t *owner, const char *name, bool pressure)
+{
+    const auto init = ReaderOptions();
     ufifo_t *reader;
     const size_t before = Published(owner);
     const int rc = ufifo_open(name, &init, &reader);
@@ -221,7 +241,7 @@ bool Visit(ufifo_t *owner, const char *name, bool pressure)
     return WaitUntil("resume", [&] { return Published(owner) - leaving >= kRingBytes; });
 }
 
-bool Rejoin(ufifo_t *owner, const char *name, long seconds)
+template <typename Pair> bool Repeat(ufifo_t *owner, long seconds, Pair run_pair)
 {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -229,7 +249,7 @@ bool Rejoin(ufifo_t *owner, const char *name, long seconds)
     auto next = start + kReportPeriod;
     uint64_t pairs = 0;
     while (!interrupted) {
-        if (!Visit(owner, name, false) || !Visit(owner, name, true))
+        if (!run_pair())
             return false;
         ++pairs;
         const auto now = Clock::now();
@@ -248,27 +268,209 @@ bool Rejoin(ufifo_t *owner, const char *name, long seconds)
     return false;
 }
 
+bool ExpectByte(TestPipe &pipe, char expected, const char *operation)
+{
+    char byte;
+    const int rc = pipe.ReadByteUntil(TestDeadline(TEST_PROCESS_TIMEOUT), &byte);
+    if (rc)
+        return Fail(operation, rc);
+    return byte == expected || Fail(operation, -EPROTO);
+}
+
 bool Exercise(ufifo_t *owner, const char *name, long seconds)
 {
     TestPipe ready;
     auto resident = Start(name, UFIFO_ROLE_CONSUMER, ready);
-    if (!resident.Valid())
+    if (!resident.Valid() || !ExpectByte(ready, kReady, "resident-start"))
         return false;
-    char byte;
-    const int rc = ready.ReadByteUntil(TestDeadline(TEST_PROCESS_TIMEOUT), &byte);
-    if (rc || byte != kReady)
-        return Fail("resident-start", rc);
     TestPipe stop;
     auto writer = Start(name, UFIFO_ROLE_PRODUCER, stop);
     if (!writer.Valid() || !WaitUntil("initial-write", [&] { return Published(owner) >= kRingBytes; }))
         return false;
-    if (!Rejoin(owner, name, seconds))
+    if (!Repeat(owner, seconds, [&] { return Visit(owner, name, false) && Visit(owner, name, true); }))
         return false;
     stop.CloseWrite();
     return Finish(writer) && Finish(resident);
 }
 
-bool Run(long seconds)
+struct Stream {
+    ufifo_t *handle;
+    size_t position;
+
+    bool Write(size_t count)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            auto message = Payload(position);
+            const auto n = ufifo_put(handle, message.data(), sizeof(message));
+            if (n != sizeof(message))
+                return Fail("put", n, position);
+            position += sizeof(message);
+        }
+        return true;
+    }
+
+    bool Read(size_t count)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            Message message;
+            const auto n = ufifo_get_timeout(handle, message.data(), sizeof(message), kTimeoutMs);
+            if (n != sizeof(message))
+                return Fail("get", n, position);
+            if (message != Payload(position))
+                return Fail("payload", -EIO, position);
+            position += sizeof(message);
+        }
+        return true;
+    }
+
+    bool ExpectFull() const
+    {
+        auto message = Payload(position);
+        errno = 0;
+        const auto n = ufifo_put(handle, message.data(), sizeof(message));
+        if (n != -EAGAIN || errno != EAGAIN)
+            return Fail("expected-full", n, position);
+        return Published(handle) == position || Fail("full-position", -ERANGE, position);
+    }
+
+    bool ExpectEmpty() const
+    {
+        Message message;
+        errno = 0;
+        const auto n = ufifo_get(handle, message.data(), sizeof(message));
+        return (n == -EAGAIN && errno == EAGAIN) || Fail("expected-empty", n, position);
+    }
+
+    bool Drain(size_t count)
+    {
+        return Read(count) && ExpectEmpty();
+    }
+};
+
+[[noreturn]] void SlowReader(const char *name, TestPipe &pipe, pid_t parent, size_t start, size_t count)
+{
+    pipe.CloseRead();
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL)) {
+        Fail("parent-death-signal", errno);
+        _exit(EXIT_FAILURE);
+    }
+    if (getppid() != parent)
+        _exit(EXIT_FAILURE);
+    const auto init = ReaderOptions();
+    Stream reader{ nullptr, start };
+    const int rc = ufifo_open(name, &init, &reader.handle);
+    if (rc) {
+        Fail("slow-open", rc, start);
+        _exit(EXIT_FAILURE);
+    }
+    if (pipe.WriteByte(kReady) || !reader.Read(count) || pipe.WriteByte(kDrainedPrefix))
+        _exit(EXIT_FAILURE);
+    for (;;)
+        pause();
+}
+
+struct DeathPoint {
+    size_t prefix;
+    size_t lead;
+};
+
+DeathPoint NextPoint(std::minstd_rand &random)
+{
+    // Leave at least one unread resident message and room for a post-registration write.
+    const size_t prefix = random() % (kCapacity - kMinLead);
+    return { prefix, kMinLead + random() % (kCapacity - prefix - kMinLead) };
+}
+
+bool FillBehindSlowReader(TestPipe &pipe, Stream &writer, Stream &resident, DeathPoint point)
+{
+    if (!ExpectByte(pipe, kReady, "slow-start") || !writer.Write(kCapacity)
+        || !ExpectByte(pipe, kDrainedPrefix, "slow-read"))
+        return false;
+    return resident.Read(point.prefix + point.lead) && writer.Write(point.prefix) && writer.ExpectFull();
+}
+
+bool KillSlowReader(const char *name, Stream &writer, Stream &resident, DeathPoint point)
+{
+    TestPipe pipe;
+    const pid_t parent = getpid();
+    const pid_t pid = ForkWithPipe(pipe);
+    if (pid < 0)
+        return false;
+    if (pid == 0)
+        SlowReader(name, pipe, parent, writer.position, point.prefix);
+    ChildProcess child(pid);
+    pipe.CloseWrite();
+    if (!FillBehindSlowReader(pipe, writer, resident, point) || !RejectExtraReader(name, ReaderOptions()))
+        return false;
+    if (kill(pid, SIGKILL))
+        return Fail("kill", errno);
+    int status;
+    const int rc = child.WaitUntil(TestDeadline(TEST_PROCESS_TIMEOUT), &status);
+    if (rc)
+        return Fail("wait", rc);
+    return (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) || Fail("slow-exit", status);
+}
+
+bool CheckReplacement(Stream &writer, Stream &resident, Stream &replacement, size_t space)
+{
+    if (writer.handle->ctrl->num_users != kReaders || resident.handle->user_id == replacement.handle->user_id)
+        return Fail("replacement-slot", -EIO, writer.position);
+    if (!replacement.ExpectEmpty() || !writer.Write(space) || !writer.ExpectFull())
+        return false;
+    if (!resident.Drain(kCapacity))
+        return false;
+    // The replacement is now the only reader holding back the writer.
+    const size_t remaining = kCapacity - space;
+    if (!writer.Write(remaining) || !writer.ExpectFull())
+        return false;
+    return replacement.Drain(kCapacity) && resident.Drain(remaining);
+}
+
+bool Recover(const char *name, Stream &writer, Stream &resident, DeathPoint point, bool write_first)
+{
+    if (!KillSlowReader(name, writer, resident, point))
+        return false;
+    if (write_first) {
+        if (!writer.Write(1))
+            return false;
+        if (writer.handle->ctrl->num_users != 1)
+            return Fail("writer-reap", -EIO, writer.position);
+    }
+    const auto init = ReaderOptions();
+    Stream replacement{ nullptr, writer.position };
+    const int rc = ufifo_open(name, &init, &replacement.handle);
+    if (rc)
+        return Fail("replacement-open", rc, writer.position);
+    const bool ok = CheckReplacement(writer, resident, replacement, point.lead - (write_first ? 1 : 0));
+    const int closed = ufifo_close(replacement.handle);
+    return closed ? Fail("replacement-close", closed, writer.position) : ok;
+}
+
+bool ExerciseDeaths(ufifo_t *owner, const char *name, long seconds)
+{
+    const auto init = ReaderOptions();
+    Stream writer{ owner, 0 };
+    Stream resident{ nullptr, 0 };
+    const int rc = ufifo_open(name, &init, &resident.handle);
+    if (rc)
+        return Fail("resident-open", rc);
+    std::minstd_rand random(kSeed);
+    DeathPoint retry{ kCapacity - kMinLead - 1, kMinLead };
+    DeathPoint attach{ 0, kCapacity - 1 };
+    const bool ok = Repeat(owner, seconds, [&] {
+        const auto next = std::chrono::steady_clock::now() + kDeathPairPeriod;
+        if (!Recover(name, writer, resident, retry, true) || !Recover(name, writer, resident, attach, false))
+            return false;
+        retry = NextPoint(random);
+        attach = NextPoint(random);
+        std::this_thread::sleep_until(next);
+        return true;
+    });
+    const int closed = ufifo_close(resident.handle);
+    return closed ? Fail("resident-close", closed, writer.position) : ok;
+}
+
+bool Run(long seconds, bool reap)
 {
     unsigned long long nonce;
     if (getrandom(&nonce, sizeof(nonce), 0) != sizeof(nonce))
@@ -286,7 +488,7 @@ bool Run(long seconds)
     const int rc = ufifo_open(name, &init, &owner);
     if (rc)
         return Fail("create", rc);
-    const bool ok = Exercise(owner, name, seconds);
+    const bool ok = reap ? ExerciseDeaths(owner, name, seconds) : Exercise(owner, name, seconds);
     const int destroyed = ufifo_destroy(owner);
     if (destroyed) {
         ufifo_close(owner);
@@ -300,19 +502,36 @@ bool Run(long seconds)
     return ok && !interrupted;
 }
 
+long ParseSeconds(const char *value)
+{
+    if (std::strspn(value, "0123456789") != std::strlen(value))
+        return 0;
+    const long seconds = std::strtol(value, nullptr, 10);
+    return seconds >= 1 && seconds <= kMaxSeconds ? seconds : 0;
+}
+
+bool ConfigureSignals()
+{
+    // An inherited SIG_IGN for SIGCHLD discards the exit status needed by waitpid.
+    if (std::signal(SIGCHLD, SIG_DFL) == SIG_ERR || std::signal(SIGTERM, Cancel) == SIG_ERR
+        || std::signal(SIGINT, Cancel) == SIG_ERR)
+        return Fail("signal", errno);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-    const long seconds =
-        argc == 2 && std::strspn(argv[1], "0123456789") == std::strlen(argv[1]) ? std::strtol(argv[1], nullptr, 10) : 0;
-    if (seconds < 1 || seconds > kMaxSeconds) {
-        std::fprintf(stderr, "usage: ufifo_churn <1-%ld>\n", kMaxSeconds);
+    const bool reap = argc == 3 && std::strcmp(argv[2], "reap") == 0;
+    const long seconds = argc == 2 || reap ? ParseSeconds(argv[1]) : 0;
+    if (!seconds) {
+        std::fprintf(stderr, "usage: ufifo_churn <1-%ld> [reap]\n", kMaxSeconds);
         return EXIT_FAILURE;
     }
-    if (std::signal(SIGTERM, Cancel) == SIG_ERR || std::signal(SIGINT, Cancel) == SIG_ERR)
+    if (!ConfigureSignals())
         return EXIT_FAILURE;
-    const bool ok = Run(seconds);
-    std::printf("mode=churn result=%s\n", ok ? "passed" : "failed");
+    const bool ok = Run(seconds, reap);
+    std::printf("mode=%s result=%s\n", reap ? "reap" : "churn", ok ? "passed" : "failed");
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

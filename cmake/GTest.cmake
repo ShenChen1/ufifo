@@ -87,6 +87,7 @@ target_link_libraries(ufifo_churn PRIVATE ufifo_shared ${RT_LIBRARY} ${PTHREAD_L
 add_dependencies(ufifo_test ufifo_churn)
 if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     add_test(NAME UfifoChurnTest.DynamicReader COMMAND ufifo_churn 1)
-    set_tests_properties(UfifoChurnTest.DynamicReader PROPERTIES
+    add_test(NAME UfifoChurnTest.ReaderDeath COMMAND ufifo_churn 1 reap)
+    set_tests_properties(UfifoChurnTest.DynamicReader UfifoChurnTest.ReaderDeath PROPERTIES
         TIMEOUT 30 LABELS "functional;stress;lifecycle;process")
 endif()
