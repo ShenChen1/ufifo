@@ -21,7 +21,7 @@ ctest --test-dir build/tests -L quick --output-on-failure --no-tests=error
 | 并发拓扑 | `-L concurrency` | SPSC、SPMC、MPSC、MPMC 和丢唤醒压力 |
 | 生命周期 | `-L lifecycle` | 登记、代际、fork、死亡回收、互斥锁恢复与锁替身 |
 | 只看链接替身 | `-L protocol` | 隔离的等待协议、读者登记和数据锁测试，检查交错、超时和错误路径 |
-| 跨进程短测 | `-L process` | 广播、损坏检测和停滞回收，长稳命令见 [P3](../docs/stability/p3.md) |
+| 跨进程短测 | `-L process` | [P3 广播、损坏检测与停滞回收](../docs/stability/p3.md)，[P5 持续写入与动态接入](../docs/stability/p5.md) |
 | 测试工具自检 | `-L tools` | 同步工具、CMake、微基准统计和广播脚本的离线自测 |
 | 示例 | `-L example` | 六个可执行示例，两项同名共享内存示例用资源锁串行执行 |
 
