@@ -57,3 +57,5 @@ ctest --test-dir build/asan --output-on-failure
 GCC TSan 对原子栅栏建模有限，也无法证明跨进程同步正确。交叉构建、模拟执行和目标机原生运行应分别报告。
 
 ARM64 目标机使用 [P9 原生验收入口](../docs/stability/p9.md)。`UfifoArm64Test.Runner` 是脚本的离线自测，不能充当原生运行结果。
+
+在含历史提交 `cc7c6c0` 的本地检出中执行 `bash test/release/check.sh`，单独检查安装包、调试包、静态与动态链接和新旧布局混用。依赖与升级步骤见 [P11 发布前检查](../docs/stability/p11.md)。
