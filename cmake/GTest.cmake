@@ -80,6 +80,15 @@ endif()
 
 include(Stability)
 
+if(NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME UfifoSoakTest.ResourceMonitor COMMAND ${Python3_EXECUTABLE} -B -m unittest test_monitor
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/stability)
+        set_tests_properties(UfifoSoakTest.ResourceMonitor PROPERTIES LABELS tools TIMEOUT 15)
+    endif()
+endif()
+
 add_executable(ufifo_churn test/stability/ufifo_churn.cpp test/support/ufifo_test_runtime.cpp)
 target_include_directories(ufifo_churn PRIVATE test/support)
 target_compile_options(ufifo_churn PRIVATE -Wall -Werror)
