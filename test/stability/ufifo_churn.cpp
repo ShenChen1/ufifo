@@ -1,3 +1,4 @@
+#include "ufifo_scenario.hpp"
 #include "ufifo_test_runtime.hpp"
 
 #include <array>
@@ -6,11 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <random>
-#include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/random.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -29,7 +27,6 @@ constexpr size_t kMinLead = 2;
 static_assert(kCapacity > kMinLead, "the resident needs a backlog after the retry");
 static_assert(kRingBytes % sizeof(Message) != 0, "messages must cross the ring boundary");
 constexpr long kTimeoutMs = std::chrono::milliseconds(TEST_PROCESS_TIMEOUT).count();
-constexpr long kMaxSeconds = 86400;
 constexpr unsigned kStopInterval = 64;
 constexpr auto kReportPeriod = std::chrono::minutes(1);
 constexpr auto kDeathPairPeriod = std::chrono::milliseconds(250);
@@ -472,11 +469,6 @@ bool ExerciseDeaths(ufifo_t *owner, const char *name, long seconds)
 
 bool Run(long seconds, bool reap)
 {
-    unsigned long long nonce;
-    if (getrandom(&nonce, sizeof(nonce), 0) != sizeof(nonce))
-        return Fail("random", errno);
-    char name[UFIFO_NAME_MAX + 1];
-    std::snprintf(name, sizeof(name), "/ufifo_churn_%ld_%016llx", static_cast<long>(getpid()), nonce);
     ufifo_init_t init{};
     init.opt = UFIFO_OPT_ALLOC;
     init.role = UFIFO_ROLE_PRODUCER;
@@ -484,39 +476,12 @@ bool Run(long seconds, bool reap)
     init.alloc.max_users = kReaders;
     init.alloc.data_mode = UFIFO_DATA_SHARED;
     init.alloc.lock = UFIFO_LOCK_NONE;
-    ufifo_t *owner;
-    const int rc = ufifo_open(name, &init, &owner);
-    if (rc)
-        return Fail("create", rc);
-    const bool ok = reap ? ExerciseDeaths(owner, name, seconds) : Exercise(owner, name, seconds);
-    const int destroyed = ufifo_destroy(owner);
-    if (destroyed) {
-        ufifo_close(owner);
-        return Fail("destroy", destroyed);
-    }
-    const int fd = shm_open(name, O_RDONLY, 0);
-    if (fd >= 0)
-        close(fd);
-    if (fd >= 0 || errno != ENOENT)
-        return Fail("unlink", fd >= 0 ? -EEXIST : -errno);
-    return ok && !interrupted;
-}
-
-long ParseSeconds(const char *value)
-{
-    if (std::strspn(value, "0123456789") != std::strlen(value))
-        return 0;
-    const long seconds = std::strtol(value, nullptr, 10);
-    return seconds >= 1 && seconds <= kMaxSeconds ? seconds : 0;
-}
-
-bool ConfigureSignals()
-{
-    // An inherited SIG_IGN for SIGCHLD discards the exit status needed by waitpid.
-    if (std::signal(SIGCHLD, SIG_DFL) == SIG_ERR || std::signal(SIGTERM, Cancel) == SIG_ERR
-        || std::signal(SIGINT, Cancel) == SIG_ERR)
-        return Fail("signal", errno);
-    return true;
+    return stability::WithRing("churn",
+                               init,
+                               [&](ufifo_t *owner, const char *name) {
+                                   return reap ? ExerciseDeaths(owner, name, seconds) : Exercise(owner, name, seconds);
+                               })
+           && !interrupted;
 }
 
 } // namespace
@@ -524,12 +489,12 @@ bool ConfigureSignals()
 int main(int argc, char **argv)
 {
     const bool reap = argc == 3 && std::strcmp(argv[2], "reap") == 0;
-    const long seconds = argc == 2 || reap ? ParseSeconds(argv[1]) : 0;
+    const long seconds = argc == 2 || reap ? stability::ParseSeconds(argv[1]) : 0;
     if (!seconds) {
-        std::fprintf(stderr, "usage: ufifo_churn <1-%ld> [reap]\n", kMaxSeconds);
+        std::fprintf(stderr, "usage: ufifo_churn <1-%ld> [reap]\n", stability::kMaxSeconds);
         return EXIT_FAILURE;
     }
-    if (!ConfigureSignals())
+    if (!stability::ConfigureSignals(Cancel))
         return EXIT_FAILURE;
     const bool ok = Run(seconds, reap);
     std::printf("mode=%s result=%s\n", reap ? "reap" : "churn", ok ? "passed" : "failed");
