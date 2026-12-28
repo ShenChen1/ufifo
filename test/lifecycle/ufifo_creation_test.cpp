@@ -1,8 +1,9 @@
-#include "ufifo.h"
+extern "C" {
+#include "ufifo_internal.h"
+}
 #include <cerrno>
 #include <gtest/gtest.h>
 #include <string>
-#include <sys/mman.h>
 #include <unistd.h>
 
 namespace {
@@ -11,7 +12,7 @@ constexpr size_t kOriginalSize = 64;
 constexpr size_t kReplacementSize = 128;
 std::string name;
 ufifo_t *replacement;
-enum class Schedule { Normal, Replace, Interrupt, FailResize };
+enum class Schedule { Normal, Replace, Interrupt, FailInit };
 Schedule schedule;
 int failed_fd = -1;
 
@@ -52,7 +53,7 @@ class UfifoCreationTest : public testing::Test {
             EXPECT_EQ(0, ufifo_close(reader));
         }
         if (original) {
-            EXPECT_EQ(0, ufifo_close(original));
+            EXPECT_EQ(0, replacement ? ufifo_close(original) : ufifo_destroy(original));
         }
         if (replacement) {
             EXPECT_EQ(0, ufifo_destroy(replacement));
@@ -92,11 +93,11 @@ TEST_F(UfifoCreationTest, InterruptedLockLeavesNewObjectIntact)
     CheckReplacement();
 }
 
-TEST_F(UfifoCreationTest, ResizeFailureCannotUnlinkAfterClose)
+TEST_F(UfifoCreationTest, InitFailureCannotUnlinkAfterClose)
 {
     const auto init = Producer(kOriginalSize, false);
-    schedule = Schedule::FailResize;
-    EXPECT_EQ(-ENOSPC, ufifo_open(name.c_str(), &init, &original));
+    schedule = Schedule::FailInit;
+    EXPECT_EQ(-ENOMEM, ufifo_open(name.c_str(), &init, &original));
     EXPECT_EQ(nullptr, original);
     CheckReplacement();
 }
@@ -116,15 +117,14 @@ extern "C" int __wrap___ufifo_lifetime_lock_exclusive(int fd, bool wait)
     return __real___ufifo_lifetime_lock_exclusive(fd, wait);
 }
 
-extern "C" int __real_ftruncate(int fd, off_t length);
-extern "C" int __wrap_ftruncate(int fd, off_t length)
+extern "C" int __real___ufifo_lock_init(ufifo_t *handle, ufifo_lock_e type);
+extern "C" int __wrap___ufifo_lock_init(ufifo_t *handle, ufifo_lock_e type)
 {
-    if (schedule != Schedule::FailResize)
-        return __real_ftruncate(fd, length);
+    if (schedule != Schedule::FailInit)
+        return __real___ufifo_lock_init(handle, type);
     schedule = Schedule::Normal;
-    failed_fd = fd;
-    errno = ENOSPC;
-    return -1;
+    failed_fd = handle->shm_fd;
+    return -ENOMEM;
 }
 
 extern "C" int __real_close(int fd);

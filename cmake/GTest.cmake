@@ -64,7 +64,7 @@ target_link_options(ufifo_data_lock_test PRIVATE
 add_executable(ufifo_creation_test test/lifecycle/ufifo_creation_test.cpp)
 target_link_options(ufifo_creation_test PRIVATE
     -Wl,--wrap=__ufifo_lifetime_lock_exclusive
-    -Wl,--wrap=ftruncate
+    -Wl,--wrap=__ufifo_lock_init
     -Wl,--wrap=close
 )
 

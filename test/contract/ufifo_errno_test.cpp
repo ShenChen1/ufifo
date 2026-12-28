@@ -163,16 +163,14 @@ TEST_F(UfifoErrnoTest, LongTimeoutOverflow)
         ufifo_put(fifo, &data, 1);
     }
 
-    std::thread t([&]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        char b;
-        ufifo_get(fifo, &b, 1);
-    });
-
-    long huge_timeout = 3000L + (long)INT_MAX; // Triggers clamp to INT_MAX
-    errno = 0;
-    EXPECT_EQ(1u, ufifo_put_timeout(fifo, &data, 1, huge_timeout));
-    t.join();
+    ssize_t result = -EINPROGRESS;
+    std::thread writer([&] { result = ufifo_put_timeout(fifo, &data, 1, LONG_MAX); });
+    EXPECT_TRUE(WaitForWaitWordArm(__ufifo_tx_wait_word(fifo)));
+    char output = 0;
+    EXPECT_EQ(1, ufifo_get(fifo, &output, 1));
+    writer.join();
+    EXPECT_EQ(1, result);
+    EXPECT_EQ(data, output);
 }
 
 TEST_F(UfifoErrnoTest, StrictTimeoutWithSpuriousWakeup)
