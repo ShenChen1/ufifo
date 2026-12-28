@@ -30,8 +30,8 @@ void __ufifo_recover_state(ufifo_t *handle)
 
     ctrl->num_users = count;
 
-    if (__ufifo_is_shared(handle))
-        __ufifo_refresh_shared_capacity(handle);
+    if (ctrl->data_mode == UFIFO_DATA_SHARED)
+        __ufifo_notify_writers(handle);
 }
 
 int __ufifo_ctrl_lock(ufifo_t *handle)

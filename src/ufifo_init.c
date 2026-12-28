@@ -86,12 +86,18 @@ static void __ufifo_unregister(ufifo_t *handle)
         handle->registered = false;
         return;
     }
+    /* Publish the last reader's progress while its slot still bounds the writer. */
+    if (__ufifo_is_shared(handle) && ctrl->num_users == 1) {
+        const size_t in = ufifo_atomic_load_acquire(&ctrl->in);
+        ufifo_atomic_store_release(&ctrl->users[handle->user_id].out, in);
+        __ufifo_update_cached_min_out(handle);
+    }
     ufifo_atomic_store_release(&ctrl->users[handle->user_id].active, false);
     __ufifo_ofd_unlock(handle->shm_fd, handle->user_id);
     ctrl->num_users--;
     handle->registered = false;
     if (__ufifo_is_shared(handle))
-        __ufifo_refresh_shared_capacity(handle);
+        __ufifo_notify_writers(handle);
 }
 
 static void __ufifo_hook_init(ufifo_t *handle, const ufifo_hook_t *hook)

@@ -72,3 +72,50 @@ TEST(UfifoWaitIntegrationTest, SharedWriterRearmsAcrossCursorAndEpochWrap)
     EXPECT_EQ(0, memcmp(output, "efghijkl", kCapacity));
     EXPECT_EQ(0, ufifo_len(writer));
 }
+
+TEST(UfifoWaitIntegrationTest, DepartingReaderLeavesCapacityPublicationToWriter)
+{
+    char data[] = "abcd";
+    constexpr size_t kCapacity = sizeof(data) - 1;
+    UfifoTestAdapter fifo(DataFormat::BYTESTREAM, DataMode::SHARED, UFIFO_LOCK_NONE, GenerateName("tx_depart"));
+    ASSERT_EQ(0, fifo.Create(kCapacity, 2, UFIFO_ROLE_PRODUCER));
+    auto *writer = fifo.GetMainHandle();
+    ufifo_t *reader = nullptr;
+    ufifo_t *departing = nullptr;
+    ASSERT_EQ(0, fifo.Attach(&reader, UFIFO_ROLE_CONSUMER));
+    ASSERT_EQ(0, fifo.Attach(&departing, UFIFO_ROLE_CONSUMER));
+    ASSERT_EQ(kCapacity, ufifo_put(writer, data, kCapacity));
+    char output[kCapacity]{};
+    ASSERT_EQ(kCapacity, ufifo_get(reader, output, kCapacity));
+
+    auto *tx = __ufifo_tx_wait_word(writer);
+    const auto armed = __ufifo_wait_arm(tx);
+    ASSERT_EQ(0, fifo.Detach(departing));
+    EXPECT_NE(armed, ufifo_atomic_load_acquire(tx));
+    EXPECT_EQ(0U, ufifo_atomic_load_acquire(&writer->ctrl->cached_min_out));
+
+    ASSERT_EQ(kCapacity, ufifo_put(writer, data, kCapacity));
+    data[0] = 'x';
+    EXPECT_EQ(-EAGAIN, ufifo_put(writer, data, kCapacity));
+    EXPECT_EQ(kCapacity, ufifo_len(reader));
+    ASSERT_EQ(kCapacity, ufifo_get(reader, output, kCapacity));
+    EXPECT_EQ(0, memcmp(output, "abcd", kCapacity));
+}
+
+TEST(UfifoWaitIntegrationTest, ControlRecoveryNotifiesWithoutPublishingAnUnpinnedCursor)
+{
+    UfifoTestAdapter fifo(DataFormat::BYTESTREAM, DataMode::SHARED, UFIFO_LOCK_NONE, GenerateName("tx_recover"));
+    constexpr size_t kCapacity = 4;
+    ASSERT_EQ(0, fifo.Create(kCapacity, 1, UFIFO_ROLE_PRODUCER));
+    auto *writer = fifo.GetMainHandle();
+    char data[kCapacity]{};
+    ASSERT_EQ(kCapacity, ufifo_put(writer, data, kCapacity));
+    auto *tx = __ufifo_tx_wait_word(writer);
+    const auto armed = __ufifo_wait_arm(tx);
+    ASSERT_EQ(0, __ufifo_ctrl_lock(writer));
+    __ufifo_recover_state(writer);
+    ASSERT_EQ(0, __ufifo_ctrl_unlock(writer));
+    EXPECT_NE(armed, ufifo_atomic_load_acquire(tx));
+    EXPECT_EQ(0U, ufifo_atomic_load_acquire(&writer->ctrl->cached_min_out));
+    EXPECT_EQ(kCapacity, ufifo_put(writer, data, kCapacity));
+}

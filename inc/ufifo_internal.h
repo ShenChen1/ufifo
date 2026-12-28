@@ -137,7 +137,8 @@ static inline ufifo_atomic_uint32_t *__ufifo_tx_wait_word(ufifo_t *handle)
 void __ufifo_log(const char *fmt, ...);
 
 /* ufifo_capacity.c */
-/* Returns true only when SHARED available capacity increases. */
+/* Only an active reader or the serialized writer can bound progress during
+ * a scan. After removing a slot, notify TX and let the writer rescan. */
 bool __ufifo_update_cached_min_out(ufifo_t *handle);
 /* ufifo_state.c */
 /* Caller must hold data_mutex unless the FIFO uses UFIFO_LOCK_NONE. */
