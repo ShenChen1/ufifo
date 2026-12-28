@@ -12,6 +12,14 @@ static int __ufifo_lock_result(int ret)
     return (ret == -EACCES || ret == -EAGAIN) ? -EBUSY : ret;
 }
 
+static int __ufifo_confirm_generation(const char *name, int fd)
+{
+    const int match = __ufifo_name_matches_fd(name, fd);
+    if (match == 1)
+        return 0;
+    return match == 0 || match == -ENOENT ? -EAGAIN : match;
+}
+
 static int __ufifo_create_fd(const char *name, bool force)
 {
     for (;;) {
@@ -27,11 +35,18 @@ static int __ufifo_create_fd(const char *name, bool force)
             return -errno;
         }
         int ret = __ufifo_lifetime_lock_exclusive(fd, true);
-        if (ret == 0)
-            return fd;
-        close(fd);
-        shm_unlink(name);
-        return ret;
+        if (ret < 0) {
+            close(fd);
+            shm_unlink(name);
+            return ret;
+        }
+        /* A force creator may have replaced the name before the first lock. */
+        ret = __ufifo_confirm_generation(name, fd);
+        if (ret < 0) {
+            close(fd);
+            return ret;
+        }
+        return fd;
     }
 }
 
@@ -81,12 +96,9 @@ int __ufifo_open_attached_fd(const char *name)
         ret = -EAGAIN;
     if (ret < 0)
         goto error;
-    ret = __ufifo_name_matches_fd(name, fd);
-    if (ret != 1) {
-        if (ret == 0 || ret == -ENOENT)
-            ret = -EAGAIN;
+    ret = __ufifo_confirm_generation(name, fd);
+    if (ret < 0)
         goto error;
-    }
     if (fstat(fd, &stat_buffer) < 0) {
         ret = -errno;
         goto error;

@@ -20,7 +20,7 @@ ctest --test-dir build/tests -L quick --output-on-failure --no-tests=error
 | 等待 | `-L wait` | 谓词、等待字、容量发布、真实 futex 集成、等待协议替身 |
 | 并发拓扑 | `-L concurrency` | SPSC、SPMC、MPSC、MPMC 和丢唤醒压力 |
 | 生命周期 | `-L lifecycle` | 登记、代际、fork、死亡回收、互斥锁恢复与锁替身，含 [P10 持锁退出和继承引用](../docs/stability/p10.md) |
-| 只看链接替身 | `-L protocol` | 隔离的等待协议、读者登记和数据锁测试，检查交错、超时和错误路径 |
+| 只看链接替身 | `-L protocol` | 隔离的等待协议、读者登记、创建换代和数据锁测试，检查交错、超时和错误路径 |
 | 跨进程短测 | `-L process` | [P3 广播、损坏检测与停滞回收](../docs/stability/p3.md)，[P5 持续写入与动态接入](../docs/stability/p5.md)，[P6 读者异常死亡与槽位回收](../docs/stability/p6.md)，[P8 多配置矩阵](../docs/stability/p8.md) |
 | 测试工具自检 | `-L tools` | 同步工具、CMake、微基准统计、广播脚本和 [P7 资源监测](../docs/stability/p7.md)的离线自测 |
 | 示例 | `-L example` | 六个可执行示例，两项同名共享内存示例用资源锁串行执行 |
@@ -34,13 +34,13 @@ ctest --test-dir build/tests --output-on-failure --no-tests=error
 ```
 
 `--no-tests=error` 防止拼错标签得到空结果。旧 CTest 若不支持该选项，先以 `-N` 核对清单再运行。
-只构建 `ufifo_test` 会同时构建三个隔离的替身程序和跨进程测试程序，足够运行 `-L functional`。直接执行 `bin/ufifo_test` 只运行主程序里的用例。全量回归需先构建全部默认目标。
+只构建 `ufifo_test` 会同时构建隔离的替身程序和跨进程测试程序，足够运行 `-L functional`。直接执行 `bin/ufifo_test` 只运行主程序里的用例。全量回归需先构建全部默认目标。
 
 ## 用例归属
 
 - 测试放在对应职责目录。公共适配器、有效参数、截止时间和进程回收工具见 [support](support/)。单句柄回绕测试沿用历史名 `SingletonTest.LargeDataThroughput`，它只检查内容。
-- 新建 GoogleTest 文件需加入 [GTest.cmake](../cmake/GTest.cmake)。在[标签表](cmake/labels.cmake)登记新夹具，复用已有跨领域夹具时按方法登记。未分类的普通套件会在 CTest 发现时报告错误。三套 `--wrap` 程序只在各自进程替换边界函数。
-- 只参数化预期语义相同的配置。在生成时排除不支持的组合，保留负向契约检查。线程先回收再做致命断言，进程用有截止时间的握手。主测试每项兜底 45 秒，等待和数据锁替身 5 秒，登记替身 10 秒，跨进程短测 30 秒。覆盖率运行除示例外的注册项。
+- 新建 GoogleTest 文件需加入 [GTest.cmake](../cmake/GTest.cmake)。在[标签表](cmake/labels.cmake)登记新夹具，复用已有跨领域夹具时按方法登记。未分类的普通套件会在 CTest 发现时报告错误。各套 `--wrap` 程序只在各自进程替换边界函数。
+- 只参数化预期语义相同的配置。在生成时排除不支持的组合，保留负向契约检查。线程先回收再做致命断言，进程用有截止时间的握手。主测试每项兜底 45 秒，等待、创建和数据锁替身 5 秒，登记替身 10 秒，跨进程短测 30 秒。覆盖率运行除示例外的注册项。
 - Python 3.10+ 可用的本机构建自动注册广播离线自测。跨进程实测需要足够的 CPU，另见[基准验证命令](benchmark/README.md)。测试组织的取舍和旧过滤名称迁移见[设计记录](../docs/adr/0004-test-design.md)。
 
 ## 构建环境

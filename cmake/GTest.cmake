@@ -61,20 +61,24 @@ target_link_options(ufifo_data_lock_test PRIVATE
     -Wl,--wrap=__ufifo_wait_notify
 )
 
-foreach(target ufifo_test ufifo_wait_protocol_test ufifo_data_lock_test)
+add_executable(ufifo_creation_test test/lifecycle/ufifo_creation_test.cpp)
+target_link_options(ufifo_creation_test PRIVATE -Wl,--wrap=__ufifo_lifetime_lock_exclusive)
+
+foreach(target ufifo_test ufifo_wait_protocol_test ufifo_data_lock_test ufifo_creation_test)
     target_link_libraries(${target} PRIVATE ufifo_static ${RT_LIBRARY} ${PTHREAD_LIBRARY} GTest::gtest_main)
     target_compile_options(${target} PRIVATE -g -O0 -Wall -Werror)
     if(COVERAGE)
         ufifo_enable_coverage(${target})
     endif()
 endforeach()
-add_dependencies(ufifo_test ufifo_wait_protocol_test ufifo_data_lock_test)
+add_dependencies(ufifo_test ufifo_wait_protocol_test ufifo_data_lock_test ufifo_creation_test)
 
 include(GoogleTest)
 if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
     gtest_discover_tests(ufifo_test PROPERTIES TIMEOUT 45)
     gtest_discover_tests(ufifo_wait_protocol_test NO_PRETTY_VALUES PROPERTIES TIMEOUT 5)
     gtest_discover_tests(ufifo_data_lock_test PROPERTIES TIMEOUT 5)
+    gtest_discover_tests(ufifo_creation_test PROPERTIES TIMEOUT 5)
     set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${CMAKE_SOURCE_DIR}/test/cmake/labels.cmake")
 endif()
 

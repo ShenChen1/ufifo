@@ -140,7 +140,7 @@ typedef struct ufifo ufifo_t;
  * @return 0 on success, negative errno on failure. Read the error from the
  * return value; ufifo_open does not set errno on every failure path.
  * @retval -ENOENT ATTACH found no object at the requested name.
- * @retval -EAGAIN ATTACH observed an object being initialized or replaced; the caller may retry.
+ * @retval -EAGAIN Initialization or replacement raced with open. The caller may retry.
  */
 UFIFO_API int ufifo_open(const char *name, const ufifo_init_t *init, ufifo_t **handle);
 

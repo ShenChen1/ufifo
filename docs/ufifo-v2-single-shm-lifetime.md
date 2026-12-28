@@ -145,7 +145,7 @@ attach 的顺序固定为：
    `-EAGAIN`。
 
 新对象在 `shm_open(O_EXCL)` 与取得 exclusive lock 之间存在极短的名字发布窗口。
-creator 在 `shm_open(O_EXCL)` 返回后立即请求 exclusive lock，把窗口压缩到最小。
+创建者取得排他锁后复核名字和 inode。若已换代或名字消失，关闭候选 fd 并返回 `-EAGAIN`。
 attach 若初次打开时名字不存在则立即返回 `-ENOENT`；若已打开的对象尚小于固定头，
 或 identity revalidation 发现换代，则释放 shared lock并返回 `-EAGAIN`。core 不内置
 重试次数和延迟，调用方自行决定重试策略。
@@ -181,7 +181,7 @@ exclusive lock 证明不存在其他遵守当前协议的活跃 handle，因此�
 ## 7. 状态与错误
 
 ```text
-ALLOC new:  create -> EXCLUSIVE(init) -> map/init -> SHARED(live)
+ALLOC new:  create -> EXCLUSIVE -> identity check -> map/init -> SHARED(live)
 ATTACH:     open -> try SHARED -> identity check -> map/validate -> live
 DESTROY:    SHARED -> try EXCLUSIVE -> unlink/free
                                 `-> -EBUSY, handle unchanged
