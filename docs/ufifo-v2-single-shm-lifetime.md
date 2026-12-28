@@ -195,7 +195,7 @@ FORCE:      open old -> try EXCLUSIVE -> unlink -> create/init new
 - 已取得 fd 后长度小于固定头：`-EAGAIN`；进入映射后的 ABI、offset/size 或长度校验失败：`-EPROTO`；
 - 初次 attach 时名字不存在：`-ENOENT`；
 - 对象尚未初始化或同名对象在 attach 期间换代：`-EAGAIN`；
-- 初始化失败：清理映射、close fd 后尝试 unlink 新建名字；当前不是持锁 unlink 的事务回滚，不将其描述成覆盖任意失败竞态的保证。
+- 初始化失败时先清理映射，持排他锁复核名字仍指向新建对象才尝试 unlink，最后 close。未拿到锁或无法复核时保留名字，可能需要 force 回收。
 - fork 子进程使用继承 handle：`-ECHILD`；
 - robust data mutex owner death：下一个 locker 清空不确定数据、恢复 mutex 并返回
   `-EOWNERDEAD`；后续操作正常继续。

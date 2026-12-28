@@ -35,13 +35,9 @@ static int __ufifo_create_fd(const char *name, bool force)
             return -errno;
         }
         int ret = __ufifo_lifetime_lock_exclusive(fd, true);
-        if (ret < 0) {
-            close(fd);
-            shm_unlink(name);
-            return ret;
-        }
         /* A force creator may have replaced the name before the first lock. */
-        ret = __ufifo_confirm_generation(name, fd);
+        if (ret == 0)
+            ret = __ufifo_confirm_generation(name, fd);
         if (ret < 0) {
             close(fd);
             return ret;

@@ -62,7 +62,11 @@ target_link_options(ufifo_data_lock_test PRIVATE
 )
 
 add_executable(ufifo_creation_test test/lifecycle/ufifo_creation_test.cpp)
-target_link_options(ufifo_creation_test PRIVATE -Wl,--wrap=__ufifo_lifetime_lock_exclusive)
+target_link_options(ufifo_creation_test PRIVATE
+    -Wl,--wrap=__ufifo_lifetime_lock_exclusive
+    -Wl,--wrap=ftruncate
+    -Wl,--wrap=close
+)
 
 foreach(target ufifo_test ufifo_wait_protocol_test ufifo_data_lock_test ufifo_creation_test)
     target_link_libraries(${target} PRIVATE ufifo_static ${RT_LIBRARY} ${PTHREAD_LIBRARY} GTest::gtest_main)

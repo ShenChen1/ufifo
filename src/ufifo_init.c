@@ -382,9 +382,10 @@ int ufifo_open(const char *name, const ufifo_init_t *init, ufifo_t **handle)
     return 0;
 
 error_fd:
-    close(fifo->shm_fd);
-    if (is_alloc)
+    /* Closing the descriptor would release the lifetime lock before unlink. */
+    if (is_alloc && __ufifo_name_matches_fd(fifo->name, fifo->shm_fd) == 1)
         shm_unlink(fifo->name);
+    close(fifo->shm_fd);
 error_handle:
     free(fifo);
     return ret;
