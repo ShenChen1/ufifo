@@ -27,6 +27,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify host architecture
         run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Exercise release packaging checks offline
+        if: matrix.arch == 'x86_64'
+        run: bash test/release/test_publish.sh
       - name: Build Release
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

@@ -6,17 +6,18 @@ on:
       - 'v*' # Trigger on tag push, e.g., v1.0.0
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
 
 jobs:
   verify:
-    permissions:
-      contents: read
     uses: ./.github/workflows/ci.yml
 
-  build-and-release:
+  build-packages:
     needs: verify
-    name: Build and Release for ${{ matrix.artifact_arch }}
+    name: Package for ${{ matrix.artifact_arch }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -44,7 +45,7 @@ jobs:
 
       - name: Configure CMake
         run: |
-          CMAKE_FLAGS=(-DUFIFO_SEPARATE_DBGINFO=ON)
+          CMAKE_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUFIFO_SEPARATE_DBGINFO=ON)
           if [ -n "${{ matrix.target }}" ]; then
             CMAKE_FLAGS+=("-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/${{ matrix.target }}.cmake")
           fi
@@ -55,27 +56,21 @@ jobs:
 
       - name: Package artifacts
         run: |
-          cd build
-          cpack -G TGZ
-          cd ..
-          
-          # Rename CPack generated artifacts to match the expected release asset names
-          mv build/ufifo-*-release.tar.gz ufifo-${{ github.ref_name }}-linux-${{ matrix.artifact_arch }}.tar.gz
-          mv build/ufifo-*-dbgsym.tar.gz ufifo-${{ github.ref_name }}-linux-${{ matrix.artifact_arch }}-dbgsym.tar.gz
+          (cd build && cpack -G TGZ)
+          mkdir assets
+          base="assets/ufifo-$TAG-linux-${{ matrix.artifact_arch }}"
+          mv build/ufifo-*-release.tar.gz "$base.tar.gz"
+          mv build/ufifo-*-dbgsym.tar.gz "$base-dbgsym.tar.gz"
 
-      - name: Upload Release Asset
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            ufifo-${{ github.ref_name }}-linux-${{ matrix.artifact_arch }}.tar.gz
-            ufifo-${{ github.ref_name }}-linux-${{ matrix.artifact_arch }}-dbgsym.tar.gz
-          generate_release_notes: true
-          draft: false
-          prerelease: false
+          name: release-linux-${{ matrix.artifact_arch }}
+          path: assets/
+          if-no-files-found: error
 
   release-docs:
     needs: verify
-    name: Build and Release API Docs
+    name: Package API Docs
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -85,15 +80,38 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake doxygen
 
       - name: Configure CMake
-        run: cmake -B build
+        run: cmake -B build -DBUILD_TESTING=OFF
 
       - name: Build Documentation
         run: cmake --build build --target doc
 
       - name: Package Documentation
-        run: tar -czvf ufifo-${{ github.ref_name }}-api-docs.tar.gz -C build/docs/html .
+        run: |
+          test -s build/docs/html/index.html
+          mkdir assets
+          tar -czf "assets/ufifo-$TAG-api-docs.tar.gz" -C build/docs/html .
 
-      - name: Upload Release Asset
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: ufifo-${{ github.ref_name }}-api-docs.tar.gz
+          name: release-api-docs
+          path: assets/
+          if-no-files-found: error
+
+  publish:
+    needs: [build-packages, release-docs]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash test/release/publish.sh assets "$TAG"
