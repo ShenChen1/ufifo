@@ -41,11 +41,17 @@ static int __ufifo_register_slot(ufifo_t *handle, size_t user_id, pid_t pid)
     ctrl->users[user_id].pid = pid;
     ufifo_atomic_store_release(&ctrl->users[user_id].active, true);
     if (ctrl->data_mode == UFIFO_DATA_SHARED) {
-        /* A scan that missed active may have reused the provisional cursor.
-         * Pair with the ordered in/active snapshot before admitting reads. */
-        ufifo_atomic_thread_fence_seq_cst();
-        const size_t start = ufifo_atomic_load_seq_cst(&ctrl->in);
-        ufifo_atomic_store_release(&ctrl->users[user_id].out, start);
+        /* A delayed provisional cursor may be too old to bound the writer.
+         * Pair each publication with the scanner's ordered in/active snapshot. */
+        size_t provisional = ufifo_atomic_load_relaxed(&ctrl->users[user_id].out);
+        for (;;) {
+            ufifo_atomic_thread_fence_seq_cst();
+            const size_t start = ufifo_atomic_load_seq_cst(&ctrl->in);
+            ufifo_atomic_store_release(&ctrl->users[user_id].out, start);
+            if (start - provisional <= ctrl->data_size)
+                break;
+            provisional = start;
+        }
     }
     ctrl->num_users++;
     return 0;

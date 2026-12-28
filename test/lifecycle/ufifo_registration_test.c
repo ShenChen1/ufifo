@@ -5,10 +5,11 @@
 #include <sys/prctl.h>
 #include <sys/wait.h>
 
-/* Only this test instruments the active store in the registration unit. */
+/* Only this test instruments slot publication in the registration unit. */
 enum { EXIT_REGISTER = 10, EXIT_UNREGISTER };
 static bool exit_after_active;
-static bool write_before_active;
+static bool advance_pending;
+static bool cross_half_range;
 static ufifo_t *writer;
 static int rounds;
 
@@ -22,12 +23,26 @@ static void advance_writer(void)
     }
 }
 
+static void before_publish(bool active)
+{
+    if (!advance_pending)
+        return;
+    if (cross_half_range && active) {
+        /* No active readers yet. Model the writer advancing past half the counter range. */
+        const size_t position = SIZE_MAX / 2 + 1 + writer->shm_size;
+        ufifo_atomic_store_relaxed(writer->kfifo.in, position);
+        ufifo_atomic_store_relaxed(writer->kfifo.out, position);
+        return;
+    }
+    advance_pending = false;
+    advance_writer();
+}
+
 #undef ufifo_atomic_store_release
 #define ufifo_atomic_store_release(p, value)                      \
     do {                                                          \
         const bool active = _Generic((p), bool *: 1, default: 0); \
-        if (active && (value) && write_before_active)             \
-            advance_writer();                                     \
+        before_publish(active);                                   \
         __atomic_store_n((p), (value), __ATOMIC_RELEASE);         \
         if (active && exit_after_active)                          \
             _exit((value) ? EXIT_REGISTER : EXIT_UNREGISTER);     \
@@ -89,6 +104,7 @@ static bool check_mode(ufifo_lock_e lock)
     if (ufifo_open(name, &init, &writer))
         return false;
     rounds = 0;
+    advance_pending = true;
     init.opt = UFIFO_OPT_ATTACH;
     init.role = UFIFO_ROLE_CONSUMER;
     ufifo_t *reader = NULL;
@@ -270,10 +286,10 @@ int main(int argc, char **argv)
     if (argc != 1)
         return EXIT_FAILURE;
 
-    write_before_active = true;
     bool ok = true;
     for (ufifo_lock_e lock = UFIFO_LOCK_NONE; lock < UFIFO_LOCK_MAX; ++lock)
         if (!check_mode(lock))
             ok = false;
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    cross_half_range = true;
+    return check_mode(UFIFO_LOCK_NONE) && ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
