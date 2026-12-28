@@ -163,7 +163,10 @@ __ufifo_calculate_layout(const ufifo_alloc_t *alloc, size_t *data_offset, size_t
         *data_size = 2;
     if (*data_size > SSIZE_MAX)
         return -EOVERFLOW;
-    return __ufifo_checked_add(*data_offset, *data_size, mapping_size);
+    ret = __ufifo_checked_add(*data_offset, *data_size, mapping_size);
+    if (ret < 0)
+        return ret;
+    return __ufifo_fits_off_t(*mapping_size) ? 0 : -EOVERFLOW;
 }
 
 static int __ufifo_validate_layout(ufifo_t *handle, size_t file_size)
@@ -282,8 +285,6 @@ static int __ufifo_init_from_user(ufifo_t *handle, const ufifo_alloc_t *alloc)
 
     if (ret < 0)
         return ret;
-    if (!__ufifo_fits_off_t(handle->mapping_size))
-        return -EOVERFLOW;
     if (ftruncate(handle->shm_fd, handle->mapping_size) < 0)
         return -errno;
     handle->ctrl = mmap(NULL, handle->mapping_size, PROT_READ | PROT_WRITE, MAP_SHARED, handle->shm_fd, 0);
@@ -329,17 +330,25 @@ error_mapping:
     return ret;
 }
 
+static int __ufifo_validate_alloc(const ufifo_alloc_t *alloc)
+{
+    if (alloc->size == 0 || alloc->max_users < 1 || alloc->max_users == SIZE_MAX)
+        return -EINVAL;
+    if (alloc->lock >= UFIFO_LOCK_MAX || alloc->data_mode >= UFIFO_DATA_MAX)
+        return -EINVAL;
+    if (!alloc->force)
+        return 0;
+
+    /* Reject invalid replacement sizes before unlinking the old object. */
+    size_t data_offset, data_size, mapping_size;
+    return __ufifo_calculate_layout(alloc, &data_offset, &data_size, &mapping_size);
+}
+
 static int __ufifo_init_validate(const ufifo_init_t *init)
 {
     if (init->opt >= UFIFO_OPT_MAX || init->role >= UFIFO_ROLE_MAX)
         return -EINVAL;
-    if (init->opt != UFIFO_OPT_ALLOC)
-        return 0;
-    if (init->alloc.size == 0 || init->alloc.max_users < 1 || init->alloc.max_users == SIZE_MAX)
-        return -EINVAL;
-    if (init->alloc.lock >= UFIFO_LOCK_MAX || init->alloc.data_mode >= UFIFO_DATA_MAX)
-        return -EINVAL;
-    return 0;
+    return init->opt == UFIFO_OPT_ALLOC ? __ufifo_validate_alloc(&init->alloc) : 0;
 }
 
 int ufifo_open(const char *name, const ufifo_init_t *init, ufifo_t **handle)

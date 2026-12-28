@@ -162,3 +162,43 @@ TEST(UfifoLayoutTest, RejectsBackingSizeOutsideOffT)
     EXPECT_EQ(-1, shm_open(name.c_str(), O_RDWR, 0));
     EXPECT_EQ(ENOENT, errno);
 }
+
+TEST(UfifoLayoutTest, InvalidForceLayoutPreservesExistingData)
+{
+    ufifo_init_t init{};
+    init.opt = UFIFO_OPT_ALLOC;
+    init.alloc.size = UFIFO_CACHELINE_SIZE;
+    init.alloc.max_users = 1;
+    init.alloc.data_mode = UFIFO_DATA_SOLE;
+    const auto name = GenerateName("force_layout");
+    ufifo_t *owner = nullptr;
+    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &owner));
+    char input = 'x';
+    ASSERT_EQ(1, ufifo_put(owner, &input, 1));
+    ASSERT_EQ(0, ufifo_close(owner));
+
+    init.alloc.size = SIZE_MAX;
+    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &owner));
+    EXPECT_EQ(UFIFO_CACHELINE_SIZE, ufifo_size(owner));
+    ASSERT_EQ(0, ufifo_close(owner));
+
+    init.alloc.force = 1;
+    EXPECT_EQ(-EOVERFLOW, ufifo_open(name.c_str(), &init, &owner));
+    EXPECT_EQ(nullptr, owner);
+    init.alloc.size = UFIFO_CACHELINE_SIZE;
+    init.alloc.max_users = (SIZE_MAX - sizeof(ufifo_ctrl_t)) / sizeof(ufifo_sub_ctrl_t);
+    EXPECT_EQ(-EOVERFLOW, ufifo_open(name.c_str(), &init, &owner));
+    EXPECT_EQ(nullptr, owner);
+    if (sizeof(off_t) == sizeof(size_t)) {
+        init.alloc.max_users = SSIZE_MAX / sizeof(ufifo_sub_ctrl_t);
+        EXPECT_EQ(-EOVERFLOW, ufifo_open(name.c_str(), &init, &owner));
+        EXPECT_EQ(nullptr, owner);
+    }
+
+    init.opt = UFIFO_OPT_ATTACH;
+    ASSERT_EQ(0, ufifo_open(name.c_str(), &init, &owner));
+    char output = 0;
+    EXPECT_EQ(1, ufifo_get(owner, &output, 1));
+    EXPECT_EQ(input, output);
+    EXPECT_EQ(0, ufifo_destroy(owner));
+}

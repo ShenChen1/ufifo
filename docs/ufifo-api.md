@@ -24,7 +24,7 @@
 | --- | --- |
 | name | 非空字符串，最多 64 字节；库不自行标准化名字，使用如 `/my_fifo` 的 POSIX SHM 名字 |
 | ALLOC，force=0 | 尝试创建，已存在时转为 attach；不调整已有对象大小、锁或模式 |
-| ALLOC，force 非零 | 尝试替换旧对象；有活跃 lifetime lease 时 `-EBUSY`，不抢占活跃对象 |
+| ALLOC，force 非零 | 先验证新布局，溢出时保留旧对象。有效布局遇到活跃 lifetime lease 返回 `-EBUSY`。旧对象删除后若因资源不足创建失败，无法回滚 |
 | ATTACH | 名字不存在 `-ENOENT`；初始化/换代窗口可能 `-EAGAIN`，重试由调用方安排 |
 | alloc.size | 正数，向上取整为 2 的幂，最小实际容量 2；溢出 `-EOVERFLOW` |
 | alloc.max_users | 至少 1，不得为 SIZE_MAX；限制登记的 consumer/duplex 句柄数，而非进程数或线程数 |
